@@ -43,6 +43,7 @@ import type {
   ToolStatus,
 } from '../lib/types';
 import { newRequestId } from '../lib/utils';
+import { streamAck } from '../lib/streamAck';
 import { streamStore } from './streamStore';
 
 /* ------------------------------- Helpers ------------------------------- */
@@ -662,6 +663,7 @@ export function ExityProvider({ children }: { children: ReactNode }) {
   const credsKey = creds ? `${creds.deviceId}|${creds.e2eKey}|${creds.phoneToken}` : '';
   useEffect(() => {
     if (!creds) {
+      streamAck.stop();
       clientRef.current = null;
       setClient(null);
       return;
@@ -696,10 +698,14 @@ export function ExityProvider({ children }: { children: ReactNode }) {
         },
         onFrame: (frame: DecodedFrame) => {
           streamStore.push(frame.header, frame.data);
+          // Flow control: count received frames and acknowledge them to the agent
+          // (throttled cumulative `stream_ack`; only while a stream is active).
+          streamAck.noteFrame((message) => instance.send(message));
         },
         onRtt: (rttMs) => coreDispatch({ type: 'rtt', rttMs }),
         onUnauthorized: () => {
           clearCreds();
+          streamAck.stop();
           streamStore.clear();
           coreDispatch({ type: 'unauthorized' });
           aiDispatch({ type: 'agent_offline' });
@@ -734,6 +740,7 @@ export function ExityProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('pageshow', onPageShow);
+      streamAck.stop();
       instance.dispose();
       if (clientRef.current === instance) clientRef.current = null;
       setClient(null);

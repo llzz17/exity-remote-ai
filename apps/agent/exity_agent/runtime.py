@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import logging
+import math
 import os
 import platform
 import threading
@@ -15,7 +16,7 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
 from .approval import ApprovalManager
-from .config import AgentConfig, ConfigError
+from .config import AgentConfig, ConfigError, detect_lan_ip
 from .crypto import (
     CryptoError,
     build_pairing_url,
@@ -47,13 +48,22 @@ STREAM_MIN_EFFECTIVE_FPS = 30.0
 STREAM_LIGHT_PROFILE_MAX_FPS = 30.0
 STREAM_QUALITY_DOWN_STEP = 5
 STREAM_QUALITY_UP_STEP = 3
+# Адаптивное разрешение: после пола качества (и пола FPS для LAN) снижаем
+# масштаб кадра, чтобы поднять фактический FPS на медленном канале.
+STREAM_RESOLUTION_SCALES = (1.0, 0.75, 0.6, 0.45)
+STREAM_MIN_EFFECTIVE_WIDTH = 480
+STREAM_MIN_EFFECTIVE_HEIGHT = 270
 # «Плохо» — приём ниже 70% от эффективной цели (джиттер 25–30 из 30 и 50–60
 # из 60 — это норма, а не повод резать качество/FPS).
 STREAM_FPS_BAD_RATIO = 0.7
-# «Хорошо» — не ниже 90% от цели. RTT туннеля ~250 мс — норма, поэтому порог
-# мягкий (800 мс): на туннеле качество восстанавливается, как и на LAN.
-STREAM_FPS_GOOD_RATIO = 0.9
+# «Хорошо» — не ниже 80% от цели (гистерезис 0.7–0.8: нейтральная зона).
+# RTT туннеля ~250 мс — норма, поэтому порог мягкий (800 мс): на туннеле
+# качество/разрешение восстанавливаются, как и на LAN.
+STREAM_FPS_GOOD_RATIO = 0.8
 STREAM_RTT_GOOD_MS = 800.0
+# Экстремальный RTT (авария канала/буфер) режет только вместе с просевшим
+# приёмом ниже 90% — самостоятельным основанием RTT не является.
+STREAM_RTT_EXTREME_RECV_RATIO = 0.9
 # RTT сам по себе (даже джиттер туннеля 250–350 мс) не причина снижения;
 # учитываем только совсем экстремальный RTT и только вместе с просевшим recv.
 STREAM_RTT_EXTREME_MS = 1200.0
@@ -67,7 +77,31 @@ STREAM_RECOVERY_STABLE_SECONDS = 4.0
 STREAM_STALL_SECONDS = 3.0
 STREAM_RESTART_COOLDOWN_SECONDS = 3.0
 STREAM_WATCHDOG_INTERVAL_SECONDS = 1.0
+# Ack-window flow control (новые клиенты: stream_start{ackFlow:true} +
+# stream_ack{n}): в «полёте» не больше N кадров, чтобы не раздувать буферы
+# relay/туннеля (иначе RTT растёт до десятков секунд, а FPS падает до 4–7).
+STREAM_ACK_DEFAULT_RTT_MS = 250.0
+STREAM_ACK_RTT_MIN_MS = 20.0
+STREAM_ACK_RTT_MAX_MS = 300.0
+STREAM_ACK_WINDOW_MIN = 2
+STREAM_ACK_WINDOW_MAX = 24
+STREAM_ACK_HIGH_RTT_MS = 600.0
+STREAM_ACK_HIGH_RTT_WINDOW = 4
+STREAM_ACK_EXTREME_RTT_MS = 1500.0
+STREAM_ACK_EXTREME_RTT_WINDOW = 2
+STREAM_ACK_STALL_SECONDS = 3.0
+STREAM_ACK_WAIT_SECONDS = 0.2
 FILE_TASKS_LIMIT = 64
+
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOOPBACK_HOSTS
 
 
 def _as_int(value: Any, default: int, low: int, high: int) -> int:
@@ -119,6 +153,32 @@ def _next_higher_fps(current: float, requested: float) -> float:
     if current + 1e-6 < requested:
         return float(requested)
     return float(current)
+
+
+def _next_lower_scale(current: float) -> float | None:
+    """Следующий меньший масштаб разрешения из STREAM_RESOLUTION_SCALES."""
+    for scale in STREAM_RESOLUTION_SCALES:
+        if scale < current - 1e-9:
+            return float(scale)
+    return None
+
+
+def _next_higher_scale(current: float) -> float | None:
+    """Следующий больший масштаб разрешения (в сторону 1.0)."""
+    for scale in reversed(STREAM_RESOLUTION_SCALES):
+        if scale > current + 1e-9:
+            return float(scale)
+    return None
+
+
+def _scaled_dimension(requested: int, scale: float, minimum: int) -> int:
+    """Эффективный размер = чётное round(requested * scale), не ниже minimum и
+    не больше запрошенного (если запрошенное меньше минимума — не увеличиваем;
+    если запрошенное нечётное — берём ближайшее чётное ≤ запрошенного)."""
+    requested = int(requested)
+    limit = max(2, requested if requested % 2 == 0 else requested - 1)
+    scaled = int(round(requested * float(scale) / 2.0)) * 2
+    return int(min(limit, max(int(minimum), scaled)))
 
 
 class AuditLog:
@@ -258,6 +318,9 @@ class AgentRuntime:
         self._effective_fps = 14.0
         self._requested_quality = 58
         self._effective_quality = 58
+        self._requested_width = 960
+        self._requested_height = 540
+        self._resolution_scale = 1.0
         self._base_quality = 58  # совместимость: база = запрошенное качество
         self._current_quality = 58  # совместимость: текущее эффективное качество
         self._bad_streak = 0
@@ -272,6 +335,13 @@ class AgentRuntime:
         self._frame_sender_task: asyncio.Task[None] | None = None
         self._stream_watchdog_task: asyncio.Task[None] | None = None
         self._stream_lock = asyncio.Lock()
+        # Ack-window flow control (только если клиент прислал ackFlow: true).
+        self._ack_flow = False
+        self._frames_sent = 0
+        self._frames_acked = 0
+        self._ack_event = asyncio.Event()
+        self._ack_last_rx = 0.0  # monotonic: последний валидный stream_ack (или старт потока)
+        self._last_feedback_rtt_ms: float | None = None
         self._pairing: dict[str, Any] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self.tunnel: Any | None = None
@@ -358,11 +428,32 @@ class AgentRuntime:
             "error": self._tunnel_error or "Туннель ещё не запущен",
         }
 
+    def _lan_relay_http_url(self) -> str:
+        """HTTP-адрес relay в локальной сети (для QR, когда туннель не работает).
+
+        Если настроенный relay_http_url сам указывает на localhost, подменяем
+        хост на реальный LAN-IP этого компьютера: телефон не сможет открыть
+        127.0.0.1 (это будет сам телефон).
+        """
+        raw = (self.config.relay_http_url or "").strip() or "http://127.0.0.1:8787"
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or 8787
+        if parsed.scheme in ("http", "https") and host and host not in _LOOPBACK_HOSTS:
+            return raw.rstrip("/")
+        lan_ip = detect_lan_ip()
+        if not lan_ip or lan_ip.startswith("127.") or lan_ip == "0.0.0.0":
+            return ""
+        return f"http://{lan_ip}:{port}"
+
     def effective_public_url(self) -> str:
         info = self.tunnel_info()
         if info["state"] == "running" and info.get("url"):
             return str(info["url"]).rstrip("/")
-        return (self.config.public_relay_url or "").strip().rstrip("/")
+        public = (self.config.public_relay_url or "").strip().rstrip("/")
+        if public and not _is_loopback_url(public):
+            return public
+        return self._lan_relay_http_url() or public
 
     async def stop(self) -> None:
         if self._stopping:
@@ -490,6 +581,9 @@ class AgentRuntime:
             stream["quality"] = int(self._effective_quality)
             stream["requestedFps"] = float(self._requested_fps)
             stream["requestedQuality"] = int(self._requested_quality)
+            stream["requestedWidth"] = int(self._requested_width)
+            stream["requestedHeight"] = int(self._requested_height)
+            stream["resolutionScale"] = float(self._resolution_scale)
         return {
             "t": "status",
             "remoteEnabled": self.config.remote_enabled,
@@ -612,6 +706,24 @@ class AgentRuntime:
                     self._frame_event.clear()
                     if not (self._stream_active and self.config.remote_enabled and self.relay.connected and self._phones_online > 0):
                         continue
+                    # Ack-window: пока в «полёте» уже window кадров, новый кадр
+                    # не отправляем (capture продолжает обновлять _latest_frame,
+                    # очередь не копится). Работает только если клиент прислал
+                    # stream_start{ackFlow:true}.
+                    if self._ack_flow:
+                        await self._wait_ack_window()
+                        if not (
+                            self._stream_active
+                            and self.config.remote_enabled
+                            and self.relay.connected
+                            and self._phones_online > 0
+                            and not self._stopping
+                        ):
+                            continue
+                        # Кадры, пришедшие пока ждали окно, перекрыты самым
+                        # свежим _latest_frame — сбрасываем их сигнал, чтобы
+                        # после отправки не отправить тот же кадр повторно.
+                        self._frame_event.clear()
                     frame = self._latest_frame
                     if frame is None:
                         continue
@@ -625,9 +737,12 @@ class AgentRuntime:
                         logger.exception("Не удалось подготовить кадр к отправке")
                         continue
                     try:
-                        await self.relay.send_bytes(blob)
+                        sent = await self.relay.send_bytes(blob)
                     except Exception:
                         logger.debug("Не удалось отправить кадр в relay", exc_info=True)
+                        sent = False
+                    if sent is not False:
+                        self._frames_sent += 1
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -638,6 +753,71 @@ class AgentRuntime:
         except asyncio.CancelledError:
             raise
 
+    def _ack_window(self) -> int:
+        """Размер окна «в полёте» по ack-window:
+        window = clamp(ceil(effective_fps * clamp(rtt, 20, 300) / 1000) + 2, 2, 24);
+        rtt = последний rttMs из stream_feedback (по умолчанию 250 мс).
+        Дополнительно: rtt > 600 мс → window <= 4; rtt > 1500 мс → window <= 2.
+        """
+        fps = max(1.0, float(self._effective_fps))
+        raw_rtt = self._last_feedback_rtt_ms
+        rtt = STREAM_ACK_DEFAULT_RTT_MS if raw_rtt is None else float(raw_rtt)
+        clamped_rtt = min(max(rtt, STREAM_ACK_RTT_MIN_MS), STREAM_ACK_RTT_MAX_MS)
+        window = int(math.ceil(fps * clamped_rtt / 1000.0)) + 2
+        window = max(STREAM_ACK_WINDOW_MIN, min(STREAM_ACK_WINDOW_MAX, window))
+        if raw_rtt is not None:
+            if raw_rtt > STREAM_ACK_EXTREME_RTT_MS:
+                window = min(window, STREAM_ACK_EXTREME_RTT_WINDOW)
+            elif raw_rtt > STREAM_ACK_HIGH_RTT_MS:
+                window = min(window, STREAM_ACK_HIGH_RTT_WINDOW)
+        return int(window)
+
+    async def _wait_ack_window(self) -> None:
+        """Ждать, пока в «полёте» станет меньше окна (или flow control/поток
+        выключен). Ждём короткими шагами по STREAM_ACK_WAIT_SECONDS, чтобы
+        stream_stop / обрыв relay не подвешивали цикл.
+
+        Окно НЕ выключается по «тишине» ack'ов: при паузе кадров (сбой захвата
+        или кратковременный обрыв туннеля) телефон физически не может
+        подтверждать кадры, и отключение окна именно в этот момент приводило к
+        неограниченному залпу кадров и раздуванию буфера (RTT 43000 мс) после
+        восстановления. Если кадры не идут, телефонный watchdog через 4.5 с
+        присылает новый stream_start — счётчики и окно сбрасываются."""
+        while True:
+            self._ack_event.clear()
+            if (
+                not self._ack_flow
+                or not self._stream_active
+                or self._stopping
+                or not self.relay.connected
+            ):
+                return
+            window = self._ack_window()
+            if self._frames_sent - self._frames_acked < window:
+                return
+            try:
+                await asyncio.wait_for(self._ack_event.wait(), timeout=STREAM_ACK_WAIT_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+
+    def _handle_stream_ack(self, raw_n: Any) -> None:
+        """Кумулятивный ack: n полученных кадров текущего потока. На адаптацию
+        качества/FPS не влияет — только двигает окно отправки."""
+        if not self._stream_active:
+            return
+        if isinstance(raw_n, bool) or not isinstance(raw_n, (int, float)):
+            return
+        if isinstance(raw_n, float) and (raw_n != raw_n or raw_n != int(raw_n)):
+            return
+        n = int(raw_n)
+        if n < 0 or n > self._frames_sent:
+            return
+        now = time.monotonic()
+        self._ack_last_rx = now
+        if n > self._frames_acked:
+            self._frames_acked = n
+            self._ack_event.set()
+
     async def _start_stream(self, msg: dict[str, Any]) -> None:
         if not self.config.remote_enabled:
             return
@@ -646,7 +826,15 @@ class AgentRuntime:
         max_height = _as_int(msg.get("maxHeight"), 540, 240, 1200)
         max_fps = _as_float(msg.get("maxFps"), 14.0, 1.0, MAX_STREAM_FPS)
         quality = _as_int(msg.get("quality"), 58, MIN_STREAM_QUALITY, MAX_STREAM_QUALITY)
-        settings = StreamSettings(max_width=max_width, max_height=max_height, quality=quality, max_fps=max_fps)
+        settings = StreamSettings(
+            max_width=_scaled_dimension(max_width, 1.0, STREAM_MIN_EFFECTIVE_WIDTH),
+            max_height=_scaled_dimension(max_height, 1.0, STREAM_MIN_EFFECTIVE_HEIGHT),
+            quality=quality,
+            max_fps=max_fps,
+        )
+        # Ack-window flow control включает только новый клиент (ackFlow: true);
+        # старые клиенты поле не шлют и работают как раньше — без ожидания ack.
+        ack_flow = msg.get("ackFlow") is True
         async with self._stream_lock:
             if not self.config.remote_enabled:
                 return
@@ -656,6 +844,11 @@ class AgentRuntime:
             self._effective_fps = max_fps
             self._requested_quality = quality
             self._effective_quality = quality
+            # Базовые (запрошенные) размеры и масштаб разрешения: новый
+            # stream_start всегда стартует с полного разрешения (scale 1.0).
+            self._requested_width = max_width
+            self._requested_height = max_height
+            self._resolution_scale = 1.0
             self._base_quality = quality
             self._current_quality = quality
             self._bad_streak = 0
@@ -666,6 +859,13 @@ class AgentRuntime:
             self._stream_started_ts = now
             self._last_frame_ts = now
             self._last_stream_restart = 0.0
+            # Ack-window: новый stream_start сбрасывает счётчики кадров/ack'ов.
+            self._ack_flow = ack_flow
+            self._frames_sent = 0
+            self._frames_acked = 0
+            self._ack_last_rx = now
+            self._last_feedback_rtt_ms = None
+            self._ack_event.clear()
             self._stream_settings = settings
             self._latest_frame = None
             self._frame_event.clear()
@@ -688,6 +888,10 @@ class AgentRuntime:
             self._stream_active = False
             self._latest_frame = None
             self._frame_event.clear()
+            # Разбудить отправителя, если он ждёт окно ack; счётчики сбросит
+            # следующий stream_start.
+            self._ack_flow = False
+            self._ack_event.set()
             self._bad_streak = 0
             self._good_streak = 0
             self._good_since = 0.0
@@ -729,6 +933,10 @@ class AgentRuntime:
         recv = _feedback_number(msg.get("recvFps"))
         rtt = _feedback_number(msg.get("rttMs"))
         now = time.monotonic()
+        if rtt is not None:
+            # Последний измеренный RTT — для окна ack-window (не для адаптации
+            # качества/FPS: там RTT сам по себе причиной снижения не является).
+            self._last_feedback_rtt_ms = float(rtt)
         if recv is None and rtt is None:
             # Фидбэк без метрик (например, только targetFps от старого клиента)
             # адаптацию не двигает.
@@ -745,7 +953,7 @@ class AgentRuntime:
             recv is not None
             and rtt is not None
             and rtt > STREAM_RTT_EXTREME_MS
-            and recv < effective_fps * STREAM_FPS_GOOD_RATIO
+            and recv < effective_fps * STREAM_RTT_EXTREME_RECV_RATIO
         ):
             # RTT сам по себе не режет поток; только совсем экстремальный
             # вместе с уже просевшим (0.7–0.9 от цели) приёмом.
@@ -776,8 +984,8 @@ class AgentRuntime:
             if now - self._last_adapt_change >= STREAM_DOWNGRADE_MIN_INTERVAL:
                 if self._apply_stream_downgrade():
                     logger.info(
-                        "Адаптация потока (снижение): fps %.0f, качество %d",
-                        self._effective_fps, self._effective_quality,
+                        "Адаптация потока (снижение): fps %.0f, качество %d, масштаб %.2f",
+                        self._effective_fps, self._effective_quality, self._resolution_scale,
                     )
                 self._last_adapt_change = now
                 self._bad_streak = 0
@@ -788,36 +996,60 @@ class AgentRuntime:
             if stable and now - self._last_adapt_change >= STREAM_UPGRADE_MIN_INTERVAL:
                 if self._apply_stream_upgrade():
                     logger.info(
-                        "Адаптация потока (повышение): fps %.0f, качество %d",
-                        self._effective_fps, self._effective_quality,
+                        "Адаптация потока (повышение): fps %.0f, качество %d, масштаб %.2f",
+                        self._effective_fps, self._effective_quality, self._resolution_scale,
                     )
                 self._last_adapt_change = now
                 self._good_streak = 0
                 self._good_since = 0.0
 
-    def _set_effective_settings(self, *, fps: float | None = None, quality: int | None = None) -> bool:
-        """Применить эффективные fps/quality к захвату (в пределах запрошенного)."""
+    def _set_effective_settings(
+        self,
+        *,
+        fps: float | None = None,
+        quality: int | None = None,
+        scale: float | None = None,
+    ) -> bool:
+        """Применить эффективные fps/quality/масштаб разрешения к захвату.
+
+        Размеры каждый раз пересчитываются из запрошенных (requested) и
+        текущего масштаба: round_even(requested * scale) с клампом к минимумам
+        (480×270) и не больше запрошенного. Изменение только scale тоже
+        применяется и возвращает True."""
         settings = self._stream_settings
         if settings is None:
             return False
         current_fps = float(self._effective_fps)
         current_quality = int(self._effective_quality)
+        current_scale = float(self._resolution_scale)
+        current_width = int(getattr(settings, "max_width", 0) or 0)
+        current_height = int(getattr(settings, "max_height", 0) or 0)
         new_fps = current_fps if fps is None else float(fps)
         new_quality = current_quality if quality is None else int(quality)
+        new_scale = current_scale if scale is None else float(scale)
         new_fps = max(1.0, min(float(self._requested_fps), new_fps))
         new_quality = max(MIN_STREAM_QUALITY, min(int(self._requested_quality), new_quality))
-        if abs(new_fps - current_fps) < 1e-6 and new_quality == current_quality:
+        new_width = _scaled_dimension(self._requested_width, new_scale, STREAM_MIN_EFFECTIVE_WIDTH)
+        new_height = _scaled_dimension(self._requested_height, new_scale, STREAM_MIN_EFFECTIVE_HEIGHT)
+        if (
+            abs(new_fps - current_fps) < 1e-6
+            and new_quality == current_quality
+            and abs(new_scale - current_scale) < 1e-9
+            and new_width == current_width
+            and new_height == current_height
+        ):
             return False
         from .capture import StreamSettings
         new_settings = StreamSettings(
-            max_width=int(getattr(settings, "max_width", 960)),
-            max_height=int(getattr(settings, "max_height", 540)),
+            max_width=int(new_width),
+            max_height=int(new_height),
             quality=int(new_quality),
             max_fps=float(new_fps),
         )
         self._effective_fps = float(new_fps)
         self._effective_quality = int(new_quality)
         self._current_quality = int(new_quality)
+        self._resolution_scale = float(new_scale)
         self._stream_settings = new_settings
         try:
             self.capture.update_settings(new_settings)
@@ -826,12 +1058,13 @@ class AgentRuntime:
         return True
 
     def _apply_stream_downgrade(self) -> bool:
-        """Один шаг снижения. Приоритет — качество, а не FPS:
-        - качество выше пола MIN_STREAM_QUALITY: качество −5;
-        - качество уже на полу: для LAN-профиля (requested > 30) эффективный
-          FPS на ступень вниз по лестнице (пол 30); для «лёгкого» профиля
-          (requested <= 30, туннель) FPS не меняется вообще.
-        Возвращает True, если настройки изменились.
+        """Один шаг снижения. Порядок: качество → FPS (только LAN) → разрешение.
+        1) quality > MIN_STREAM_QUALITY (40): качество −5;
+        2) качество на полу, «лёгкий» профиль (requested <= 30, туннель):
+           FPS не трогаем, понижаем масштаб разрешения (1.0→0.75→0.6→0.45);
+        3) качество на полу, LAN (requested > 30): сначала FPS по лестнице
+           60→50→40→30, затем (когда FPS уже 30) — масштаб разрешения.
+        Если всё уже на минимумах — False.
         """
         fps = float(self._effective_fps)
         quality = int(self._effective_quality)
@@ -840,16 +1073,27 @@ class AgentRuntime:
                 quality=max(MIN_STREAM_QUALITY, quality - STREAM_QUALITY_DOWN_STEP)
             )
         if float(self._requested_fps) <= STREAM_LIGHT_PROFILE_MAX_FPS:
+            lower = _next_lower_scale(self._resolution_scale)
+            if lower is not None:
+                return self._set_effective_settings(scale=lower)
             return False
         new_fps = _next_lower_fps(fps, self._requested_fps)
         if abs(new_fps - fps) >= 1e-6:
             return self._set_effective_settings(fps=new_fps)
+        lower = _next_lower_scale(self._resolution_scale)
+        if lower is not None:
+            return self._set_effective_settings(scale=lower)
         return False
 
     def _apply_stream_upgrade(self) -> bool:
-        """Один шаг восстановления: качество +3 (не выше base) и, если это
+        """Один шаг восстановления: сначала разрешение к 1.0 (0.45→0.6→0.75→1.0),
+        и только когда scale == 1.0 — качество +3 (не выше base) и, если это
         LAN-профиль (requested > 30) и effective FPS ниже запрошенного, подъём
         FPS на ступень лестницы. Для requested <= 30 FPS не меняется."""
+        if float(self._resolution_scale) < 1.0 - 1e-9:
+            higher = _next_higher_scale(self._resolution_scale)
+            if higher is not None:
+                return self._set_effective_settings(scale=higher)
         fps = float(self._effective_fps)
         quality = int(self._effective_quality)
         new_quality = min(int(self._requested_quality), quality + STREAM_QUALITY_UP_STEP)
@@ -934,7 +1178,7 @@ class AgentRuntime:
         if not self.config.remote_enabled:
             if t == "input":
                 return
-            if t in ("stream_feedback", "stream_stop"):
+            if t in ("stream_feedback", "stream_stop", "stream_ack"):
                 return
             await self._send_encrypted({
                 "t": "error", "requestId": request_id, "code": "remote_disabled",
@@ -948,6 +1192,8 @@ class AgentRuntime:
             await self._stop_stream(notify=True)
         elif t == "stream_feedback":
             self._handle_stream_feedback(msg)
+        elif t == "stream_ack":
+            self._handle_stream_ack(msg.get("n"))
         elif t == "input":
             try:
                 self.inputs.execute_input(msg)
@@ -1252,6 +1498,8 @@ class AgentRuntime:
     async def prepare_pairing(self) -> dict[str, Any]:
         warning_parts: list[str] = []
         tunnel_state = self.tunnel_info()
+        public = ""
+        tunnel_failed = False
         if tunnel_state["enabled"]:
             if tunnel_state["state"] == "running" and tunnel_state.get("url"):
                 public = str(tunnel_state["url"]).strip().rstrip("/")
@@ -1265,17 +1513,32 @@ class AgentRuntime:
                 if tunnel_url:
                     public = tunnel_url.strip().rstrip("/")
                 else:
-                    public = (self.config.public_relay_url or "").strip().rstrip("/")
+                    tunnel_failed = True
                     detail = self.tunnel_info().get("error") or ""
                     message = "Публичный туннель Cloudflare не запустился"
                     if detail:
                         message += f": {detail}"
                     message = message.rstrip(".") + (
-                        ". QR-код использует локальный адрес — телефон сможет подключиться только в той же Wi-Fi сети."
+                        ". QR-код использует LAN-адрес этого компьютера — телефон сможет подключиться только в той же Wi-Fi сети."
                     )
                     warning_parts.append(message)
-        else:
-            public = (self.config.public_relay_url or "").strip().rstrip("/")
+        if not public:
+            configured = (self.config.public_relay_url or "").strip().rstrip("/")
+            if configured and not _is_loopback_url(configured):
+                public = configured
+            else:
+                lan = self._lan_relay_http_url()
+                if lan:
+                    public = lan
+                    if not tunnel_state["enabled"] and not tunnel_failed:
+                        warning_parts.append(
+                            "Публичный доступ выключен — QR-код использует LAN-адрес этого компьютера "
+                            "(телефон сможет подключиться только в той же Wi-Fi сети)."
+                        )
+                else:
+                    # Нет LAN-адреса — оставляем как есть, ниже сработает
+                    # предупреждение про localhost или ошибка PairingError.
+                    public = configured
         parsed = urlparse(public)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise PairingError(

@@ -8,6 +8,7 @@ import {
   streamWatchdogTick,
   type StreamWatchdog,
 } from '../lib/streamConfig';
+import { streamAck } from '../lib/streamAck';
 import { newRequestId } from '../lib/utils';
 import { useExity } from '../state/ExityProvider';
 import { streamStore } from '../state/streamStore';
@@ -60,6 +61,7 @@ export function DesktopTab({ active }: DesktopTabProps) {
   /* ---- stream lifecycle: only while Desktop is active and controls are allowed ---- */
   useEffect(() => {
     if (!streaming) {
+      streamAck.stop();
       streamStore.clear();
       return;
     }
@@ -79,6 +81,10 @@ export function DesktopTab({ active }: DesktopTabProps) {
     /** Sends `stream_start` with the current best settings (also used to recover a stalled stream). */
     const requestStream = () => {
       if (cancelled || !streamOn) return;
+      // Every stream_start (initial request and watchdog restart) begins a new
+      // acknowledgement stream: the agent resets its frame counters and expects
+      // acks to start from 1 again.
+      streamAck.reset();
       send({
         t: 'stream_start',
         requestId: newRequestId('stream'),
@@ -86,6 +92,7 @@ export function DesktopTab({ active }: DesktopTabProps) {
         maxHeight: profile.maxHeight,
         quality: profile.quality,
         maxFps: profile.maxFps,
+        ackFlow: true,
       });
     };
 
@@ -142,6 +149,7 @@ export function DesktopTab({ active }: DesktopTabProps) {
       streamOn = false;
       stopFeedback();
       stopWatchdog();
+      streamAck.stop();
       send({ t: 'stream_stop' });
     };
 
@@ -157,6 +165,7 @@ export function DesktopTab({ active }: DesktopTabProps) {
       cancelled = true;
       document.removeEventListener('visibilitychange', onVisibility);
       stop();
+      streamAck.stop();
       streamStore.clear();
     };
   }, [streaming, send]);

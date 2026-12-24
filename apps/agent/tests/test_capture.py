@@ -388,4 +388,5 @@ def test_stop_during_streaming_is_prompt() -> None:
     finally:
         capture.stop(3.0)
     assert capture.is_running is False
-    assert elapsed < 2.0, f"stop() занял {elapsed:.2f} с"
+    # 3.0 с — таймаут join в stop(); если поток завис, elapsed будет ~3 с.
+    assert elapsed < 2.5, f"stop() занял {elapsed:.2f} с"

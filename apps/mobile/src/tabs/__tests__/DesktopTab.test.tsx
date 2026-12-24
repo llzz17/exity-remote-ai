@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { streamAck } from '../../lib/streamAck';
 import { streamStore } from '../../state/streamStore';
 import { DesktopTab } from '../DesktopTab';
 
@@ -44,10 +45,12 @@ describe('DesktopTab — stream lifecycle', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
     Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 2 });
     localStorage.clear();
+    streamAck.stop();
   });
 
   afterEach(() => {
     cleanup();
+    streamAck.stop();
     vi.useRealTimers();
     vi.restoreAllMocks();
     streamStore.dispose();
@@ -64,6 +67,7 @@ describe('DesktopTab — stream lifecycle', () => {
       maxHeight: 800,
       quality: 62,
       maxFps: 60,
+      ackFlow: true,
     });
     expect(typeof starts[0].requestId).toBe('string');
 
@@ -104,6 +108,7 @@ describe('DesktopTab — stream lifecycle', () => {
       maxHeight: 800,
       quality: 62,
       maxFps: 60,
+      ackFlow: true,
     });
     expect(starts[1].requestId).not.toBe(starts[0].requestId);
 
@@ -134,5 +139,42 @@ describe('DesktopTab — stream lifecycle', () => {
     });
     expect(sent('stream_start')).toHaveLength(0);
     expect(sent('stream_feedback')).toHaveLength(0);
+  });
+
+  it('enables flow control and acknowledges received frames; restarts the counter on a new stream_start and stops with the stream', () => {
+    render(<DesktopTab active />);
+    expect(sent('stream_start')[0].ackFlow).toBe(true);
+
+    // The provider forwards every decoded frame to the tracker.
+    streamAck.noteFrame(sendMock);
+    expect(sent('stream_ack')).toEqual([{ t: 'stream_ack', n: 1 }]);
+
+    // Frames within the 100 ms window are coalesced into one trailing ack.
+    vi.advanceTimersByTime(20);
+    streamAck.noteFrame(sendMock);
+    expect(sent('stream_ack')).toHaveLength(1);
+    vi.advanceTimersByTime(80);
+    expect(sent('stream_ack')).toEqual([
+      { t: 'stream_ack', n: 1 },
+      { t: 'stream_ack', n: 2 },
+    ]);
+
+    // Watchdog restart: a new stream_start resets the acknowledgement counter to 1.
+    nowMs = 5000;
+    act(() => {
+      vi.advanceTimersByTime(900); // watchdog tick at t=1000
+    });
+    expect(sent('stream_start')).toHaveLength(2);
+    expect(sent('stream_start')[1].ackFlow).toBe(true);
+    streamAck.noteFrame(sendMock);
+    expect(sent('stream_ack').slice(-1)).toEqual([{ t: 'stream_ack', n: 1 }]);
+
+    // stream_stop (unmount) silences the tracker; late frames are ignored.
+    const acksBeforeStop = sent('stream_ack').length;
+    cleanup();
+    expect(sent('stream_stop')).toHaveLength(1);
+    streamAck.noteFrame(sendMock);
+    vi.advanceTimersByTime(1000);
+    expect(sent('stream_ack')).toHaveLength(acksBeforeStop);
   });
 });

@@ -155,8 +155,19 @@ let publicUrlValue = "";
     $("pairing-error").classList.add("hidden");
     $("qr-image").src = data.qrDataUrl;
     const warning = $("pairing-warning");
-    if (data.warning) {
-      warning.textContent = data.warning;
+    let warningText = data.warning || "";
+    try {
+      const host = new URL(data.url).hostname.toLowerCase();
+      $("pairing-url-host").textContent = host;
+      if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+        warningText = (warningText ? warningText + " " : "") +
+          "QR-код ведёт на localhost (" + host + ") — телефон не сможет его открыть. Убедитесь, что служба на этом ПК обновлена и туннель активен, и подготовьте привязку заново.";
+      }
+    } catch (e) {
+      $("pairing-url-host").textContent = "—";
+    }
+    if (warningText) {
+      warning.textContent = warningText;
       warning.classList.remove("hidden");
     } else {
       warning.classList.add("hidden");
