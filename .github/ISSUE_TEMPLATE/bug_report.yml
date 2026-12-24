@@ -1,0 +1,60 @@
+name: Баг-репорт
+description: Что-то работает не так, как описано в README
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за отчёт! **Не прикладывайте** ключи DeepSeek, токены, `config.json`, `.local-data/`, адрес своего туннеля и скриншоты реального рабочего стола.
+        Об уязвимостях сообщайте приватно: вкладка **Security** → **Report a vulnerability** (см. `SECURITY.md` в корне репозитория).
+  - type: textarea
+    id: what
+    attributes:
+      label: Что произошло
+      description: Ожидаемое и фактическое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Компонент
+      options:
+        - Windows Agent
+        - Relay
+        - PWA / iPhone
+        - Туннель Cloudflare
+        - Служба Windows / скрипты
+        - Документация
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Окружение
+      description: Версия Windows, Python, Node.js, iPhone/iOS, браузер, LAN или туннель
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Логи (без секретов)
+      description: Фрагменты `logs/agent.log`, `logs/cloudflared.log`, `relay.err.log`
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Проверка на секреты
+      options:
+        - label: Я не приложил ключи, токены, config.json, .local-data и личные данные
+          required: true

@@ -1,0 +1,28 @@
+# BuildKit per-Dockerfile ignore list for deploy/relay.Dockerfile.
+# Build context is the repository root; keep it small and free of host-built
+# artifacts (especially Windows node_modules / .venv / local databases).
+# (Legacy builders without BuildKit ignore this file — do not run docker build
+#  with DOCKER_BUILDKIT=0, or keep node_modules out of the context yourself.)
+
+.git
+.gitignore
+.dsh-project-memory
+.venv
+venv
+data
+docs
+scripts
+apps/agent
+apps/relay/tests
+apps/relay/.pytest_cache
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/*.egg-info
+**/node_modules
+**/dist
+.env
+.env.*
+*.db
+*.sqlite3
+*.log

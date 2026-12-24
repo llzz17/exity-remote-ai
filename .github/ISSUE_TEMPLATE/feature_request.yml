@@ -1,0 +1,36 @@
+name: Идея или улучшение
+description: Предложить возможность или улучшение
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу это решает
+      description: Что сейчас неудобно или чего не хватает
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Предлагаемое решение
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Альтернативы и ограничения
+      description: Что уже пробовали, что важно не сломать (безопасность, совместимость с iPhone, работа без VPS)
+  - type: dropdown
+    id: component
+    attributes:
+      label: Компонент
+      options:
+        - Windows Agent
+        - Relay
+        - PWA / iPhone
+        - Туннель Cloudflare
+        - Служба Windows / скрипты
+        - Документация
+    validations:
+      required: true

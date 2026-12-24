@@ -1,0 +1,250 @@
+# EXITY REMOTE AI — протокол (v1)
+
+Все имена полей и типы в этом документе — источник истины для агента, relay и мобильного PWA.
+
+> Туннель Cloudflare и служба Windows не меняют протокол E2E и WebSocket relay: они влияют только на публичный адрес в QR-ссылке и на локальное состояние панели (§6, §7). Формат сообщений §2–§5 остаётся прежним.
+
+## 1. HTTP API relay
+
+Базовый URL: `http(s)://<relay>`.
+
+| Метод | Путь | Авторизация | Тело | Ответ |
+|---|---|---|---|---|
+| GET | `/api/health` | — | — | `200 {ok:true, service:"exity-relay", version:"1.0.0"}` |
+| POST | `/api/devices/register` | — | `{deviceId, token, name}` | `200 {ok:true, deviceId, name}`; `409` если `deviceId` занят другим токеном |
+| POST | `/api/devices/{deviceId}/pairing` | `Authorization: Bearer <deviceToken>` | `{pairId, proof, ttlSeconds?}` | `201 {ok:true, pairId, expiresAt}` (epoch ms; TTL 600 с по умолчанию, диапазон 120–1800) |
+| POST | `/api/pairing/claim` | — | `{pairId, proof}` | `200 {ok:true, phoneToken, phoneId, deviceId, deviceName}`; `404 {ok:false, error:"pairing_invalid"}` |
+| DELETE | `/api/devices/{deviceId}/phones` | `Authorization: Bearer <deviceToken>` | — | `200 {ok:true, revoked:N}` |
+| WS | `/ws` | первое сообщение `auth` | см. §2 | — |
+
+Ограничения: `deviceId` 8–64 символа `[A-Za-z0-9_-]`, `token`/`phoneToken` 16–256 символов `[A-Za-z0-9_-]`, `name` до 64 символов, `pairId` 8–64 символа `[A-Za-z0-9_-]`, `proof` 16–128 символов `[A-Za-z0-9_-]`. Ошибки: `{ok:false, error:"<код>", message?:"<текст>"}`.
+
+Привязка действует до `expiresAt` и допускает несколько claim (для установки PWA на iOS) — каждый claim создаёт новый `phoneToken`. После `expiresAt` claim возвращает 404. `DELETE .../phones` отзывает все токены телефонов устройства и принудительно закрывает их WebSocket-сессии.
+
+## 2. WebSocket relay
+
+URL: `ws(s)://<relay>/ws`. Максимальный размер сообщения — 4 МиБ. Первое сообщение от клиента (в течение 10 с):
+
+```json
+{"type":"auth","role":"agent","deviceId":"<id>","token":"<deviceToken|phoneToken>"}
+```
+
+Успех (relay → клиент):
+
+```json
+{"type":"auth_ok","role":"agent","deviceId":"<id>","connectionId":"<id>","agentOnline":true,"phonesOnline":1}
+```
+
+Ошибка: `{"type":"auth_error","error":"unauthorized"}` и закрытие с кодом 4401.
+
+Изменение присутствия (relay → все подключённые к устройству):
+
+```json
+{"type":"presence","agentOnline":true,"phonesOnline":2}
+```
+
+Данные (клиент → relay), только зашифрованный конверт:
+
+```json
+{"type":"data","payload":{"n":"<base64url nonce>","c":"<base64url ciphertext+tag>"}}
+```
+
+Relay пересылает это противоположной стороне (agent ↔ mobile), добавляя `from` (роль отправителя):
+
+```json
+{"type":"data","from":"mobile","payload":{"n":"…","c":"…"}}
+```
+
+Бинарные кадры: только `agent → relay → mobile`. Агент отправляет бинарное WS-сообщение `nonce(12) || ciphertext+tag`; relay пересылает его как бинарное сообщение всем mobile-подключениям этого устройства (при переполнении очереди кадр отбрасывается). Бинарные сообщения от mobile relay игнорирует.
+
+Relay не знает E2E-ключей и не может расшифровать `payload` и бинарные кадры.
+
+## 3. Сквозное шифрование
+
+- `K` — 32 байта (`e2e_key`, base64url в QR как `k`).
+- `deviceId` — строка из QR (`d`).
+- AES-256-GCM, nonce — 12 случайных байт; тег — 16 байт в конце ciphertext.
+- JSON: AAD = UTF-8 `exity-remote-ai/json/v1/<deviceId>`; конверт `{n: b64url(nonce), c: b64url(ciphertext||tag)}`; plaintext — UTF-8 JSON объекта сообщения.
+- Бинарный кадр: AAD = UTF-8 `exity-remote-ai/frame/v1/<deviceId>`; сообщение = `nonce(12) || ciphertext||tag`; plaintext = `uint32_be(len(headerJson)) || headerJson(UTF-8) || payloadBytes`.
+- Base64url — без padding (`=`).
+
+## 4. Привязка (детали)
+
+- `pairSecret` — base64url(16 случайных байт), `pairId` — 16 случайных байт в hex (32 символа).
+- `proof = base64url(SHA-256(UTF-8("exity-pair-v1:" + pairSecret)))`.
+- Relay хранит `SHA-256(proof)` для `pairId`; при claim сравнивает хэш присланного proof.
+- QR-ссылка: `<public_relay_url>/#pair=<base64url(JSON)>`, где JSON:
+  `{"v":1,"d":deviceId,"p":pairId,"s":pairSecret,"k":e2eKeyB64url,"n":deviceName}`.
+- Мобильный клиент после `POST /api/pairing/claim` сохраняет `{deviceId, deviceName, e2eKey, phoneToken, phoneId}` в `localStorage` и очищает `#pair=…` из адресной строки.
+
+## 5. Сообщения внутри E2E (JSON)
+
+Все сообщения — объекты с полем `t`. Неизвестные `t` игнорируются. Время `ts` — epoch ms. Строковые лимиты: `requestId` ≤ 64 символов.
+
+### 5.1 Сессия
+
+| Направление | `t` | Поля |
+|---|---|---|
+| mobile → agent | `client_hello` | `{t, protocol:1, client?:string}` |
+| agent → mobile | `hello` | `{t:"hello", protocol:1, deviceId, deviceName, version, os, screen:{width,height}, remoteEnabled:boolean, ai:{configured:boolean, model:string, workspace:string}, stream:{active:boolean}}` |
+| agent → mobile | `status` | `{t:"status", remoteEnabled, screen:{width,height}, ai:{configured, model, busy}, stream:{active:boolean, fps?:number, width?:number, height?:number, quality?:number}}` |
+| mobile → agent | `ping` | `{t:"ping", ts}` |
+| agent → mobile | `pong` | `{t:"pong", ts, serverTs}` |
+| agent → mobile | `error` | `{t:"error", requestId?, code, message}` |
+
+После `client_hello` агент отправляет `hello`, `status` и `chat_history` (только этому телефону). `status` также транслируется при изменениях (стрим, remoteEnabled, AI busy, настройки). `chat_history` отправляется всем телефонам после изменений истории (`ai_clear` и т.п.) или конкретному при `client_hello`.
+
+### 5.2 Экран
+
+mobile → agent:
+
+- `stream_start`: `{t, requestId?, maxWidth:number, maxHeight:number, quality?:number, maxFps?:number}`. Агент ограничивает: ширина 320–1920, высота 240–1200, quality 30–85 (по умолчанию 58), maxFps 1–30 (по умолчанию 14).
+- `stream_stop`: `{t}`.
+- `stream_feedback`: `{t, recvFps:number, rttMs?:number, targetFps?:number}` примерно раз в секунду.
+
+agent → mobile (бинарные кадры, plaintext header):
+
+```json
+{"t":"frame","seq":12,"ts":1735000000000,"w":960,"h":540,"q":58,"fps":14.0,
+ "cursor":{"x":0.512,"y":0.301,"visible":true},
+ "screen":{"width":1920,"height":1080}}
+```
+
+`w/h` — размеры JPEG; `cursor.x/y` — нормализованные координаты (0..1) в пределах основного экрана; `screen` — размеры основного экрана в пикселях. Далее идут байты JPEG. Поток идёт только при `remoteEnabled=true` и хотя бы одном активном запросе; при `phonesOnline=0` агент автоматически останавливает поток.
+
+### 5.3 Ввод
+
+mobile → agent, все с `t:"input"` и полем `kind`:
+
+| `kind` | Поля | Смысл |
+|---|---|---|
+| `move_rel` | `dx`, `dy` | Относительное смещение курсора в долях ширины/высоты экрана (может быть < 0). |
+| `move_abs` | `x`, `y` | Абсолютная позиция 0..1. |
+| `button` | `button:"left"\|"right"\|"middle"`, `action:"click"\|"double"\|"down"\|"up"` | Кнопки мыши (`action` по умолчанию `"click"`). |
+| `wheel` | `dx`, `dy` | Прокрутка в «щелчках» колеса; `dy>0` — вверх, `dx>0` — вправо. Дробные значения накапливаются агентом. |
+| `key` | `name` | Нажатие клавиши/сочетания: `enter`, `esc`, `tab`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pgup`, `pgdn`, `space`, `f1`..`f12`, `win`, `win+d`, `win+e`, `win+r`, `win+l`, `win+tab`, `alt+tab`, `alt+f4`, `ctrl+c`, `ctrl+v`, `ctrl+x`, `ctrl+z`, `ctrl+y`, `ctrl+a`, `ctrl+s`, `ctrl+f`, `printscreen`, `capslock`. |
+| `text` | `text` ≤ 4000 символов | Ввод Unicode-текста; `\n` трактуется как Enter. |
+
+При `remoteEnabled=false` ввод игнорируется. Никаких подтверждений на каждый ввод не отправляется.
+
+### 5.4 Файлы
+
+mobile → agent:
+
+- `files_list`: `{t, requestId, path?}`. Пустой `path` → рабочая папка AI (`workspace_dir`). Специальный `path:"roots"` → список корней.
+- `files_preview`: `{t, requestId, path}`.
+- `files_mkdir`: `{t, requestId, path, name}`.
+- `files_create`: `{t, requestId, path, name, content?}`.
+- `files_rename`: `{t, requestId, path, newName}`.
+- `files_delete`: `{t, requestId, path}` — требует подтверждения (см. §5.6).
+- `files_search`: `{t, requestId, root, query}`.
+- `files_set_workspace`: `{t, requestId, path}` — сделать папку рабочей для AI.
+- `files_reveal`: `{t, requestId, path}` — открыть в Проводнике.
+
+agent → mobile:
+
+- `files_list`: `{t, requestId, ok:true, path, parent:string|null, entries:[{name, path, type:"dir"|"file", size, modified:number|null, ext?}], roots:[{name, path}], truncated?:boolean}` или `{t, requestId, ok:false, error}`.
+  - `roots` всегда содержит: диски (`C:\`, …), `Домашняя папка`, `Рабочая папка AI`.
+  - Для `path:"roots"` или отсутствующего `path` агентом выбирается рабочая папка (для `"roots"` — домашняя папка пользователя); `parent` — родительский каталог или `null`.
+- `files_preview`: `{t, requestId, ok:true, path, name, kind:"text"|"image"|"other", size, modified, mime, content?, dataUrl?, truncated?:boolean, message?}` либо `{ok:false, error}`. Текст до 200 КиБ (обрезается), изображения до 1.5 МиБ (`dataUrl`).
+- `files_op`: `{t, requestId, op:"mkdir"|"create"|"rename"|"delete"|"set_workspace"|"reveal", ok:boolean, path?, error?, denied?:boolean}`.
+- `files_search`: `{t, requestId, ok:boolean, root?, results:[{name, path, type, size, modified}], truncated?:boolean, error?}`.
+
+Ошибки — человекочитаемые на русском в поле `error`.
+
+### 5.5 Подтверждения
+
+agent → mobile:
+
+```json
+{"t":"approval_request","id":"apr_<hex>","kind":"tool"|"file_delete",
+ "title":"Удалить файл?","detail":"C:\\Users\\...\\old.txt","risk":"high",
+ "tool":"delete_path","contextId":"<requestId для file_delete>",
+ "expiresAt":1735000120000}
+```
+
+mobile → agent: `{"t":"approval_decision","id":"apr_…","approved":true|false}`.
+
+Таймаут 120 с → отказ. Если `phonesOnline=0` или удалённый доступ выключен, ожидающие подтверждения немедленно отклоняются. `detail` — до 4000 символов, показывается пользователю (не секрет). Для `file_delete` ответ приходит также в `files_op` с `requestId=contextId`.
+
+### 5.6 AI Assistant
+
+mobile → agent:
+
+- `ai_chat`: `{t, requestId, text}` (текст 1–8000 символов; обрезается по краям). Один активный запрос: при занятости — `ai_error`.
+- `ai_cancel`: `{t, requestId?}`.
+- `ai_clear`: `{t}` — очистить диалог.
+
+agent → mobile:
+
+- `chat_history`: `{t, messages:[ChatMessage]}`.
+- `chat_message`: `{t, requestId?, message:ChatMessage}` — сохранённое сообщение (эхо пользователя, финальный ответ ассистента).
+- `ai_status`: `{t, requestId, phase:"thinking"|"tool"|"approval"|"finalizing", label?}`.
+- `ai_delta`: `{t, requestId, text}` — приращение текста текущего ответа (черновик).
+- `ai_tool_start`: `{t, requestId, callId, tool, label, summary}` — началось действие инструмента (мобильный клиент очищает черновик).
+- `ai_tool_end`: `{t, requestId, callId, tool, label, summary, status:"done"|"error"|"denied", detail?}`.
+- `ai_screenshot`: `{t, requestId, callId?, mime:"image/jpeg", data:"<base64>", width, height}` — превью скриншота для чата.
+- `ai_error`: `{t, requestId, code, message}` — фатальная ошибка запроса.
+- `ai_done`: `{t, requestId, ok:boolean, cancelled?:boolean}` — запрос завершён (успех/ошибка/отмена).
+
+`ChatMessage`:
+
+```json
+{"id":"m_<uuid>","role":"user"|"assistant","content":"...","ts":1735000000000,
+ "tools":[{"callId":"...","tool":"powershell","label":"Команда PowerShell","summary":"npm run build","status":"done"}]}
+```
+
+- `tools` есть только у assistant (может отсутствовать/быть пустым).
+- При фатальной ошибке/отмене финальное assistant-сообщение не создаётся; `ai_error`/`ai_done` завершают поток.
+- После успешного завершения агент отправляет `chat_message` с финальным assistant-сообщением и `ai_done {ok:true}`.
+- История хранится на агенте; при подключении телефона приходит `chat_history` (последние 100 сообщений).
+- Если DeepSeek не настроен, `ai_chat` завершается `ai_error` с кодом `ai_not_configured` и понятным сообщением.
+
+## 6. Локальная панель агента (только localhost)
+
+Базовый URL: `http://127.0.0.1:<local_ui_port>` (по умолчанию 8790). Доступ по токену: `GET /?token=<local_admin_token>` (HTML), API — заголовок `X-Exity-Token: <local_admin_token>` или query `?token=`. Без токена — 401.
+
+| Метод | Путь | Тело | Ответ |
+|---|---|---|---|
+| GET | `/` | — | HTML-панель (при неверном токене 401) |
+| GET | `/api/state` | — | `{deviceId, deviceName, remoteEnabled, relay:{url, httpUrl, publicUrl, connected, lastError}, publicUrl, tunnel:{enabled, state, url, error}, phonesOnline, ai:{configured, model, workspace}, pairing:{active, expiresAt?, url?}, version}` |
+| POST | `/api/pairing/start` | `{}` | `{ok:true, url, qrDataUrl, expiresAt, warning?, code?}` или `{ok:false, error}`; создаёт привязку на relay и QR для iPhone |
+| POST | `/api/settings` | `{deepseekApiKey?, deepseekModel?, workspaceDir?, remoteEnabled?}` | `{ok:true, ai?:{configured, model}}`; пустой `deepseekApiKey` не затирает сохранённый |
+| POST | `/api/remote/toggle` | `{enabled:boolean}` | `{ok:true, remoteEnabled}` |
+| POST | `/api/phones/revoke` | `{}` | `{ok:true, revoked}` |
+| GET | `/api/audit?limit=50` | — | `{ok:true, entries:[…]}` |
+
+Кнопка подготовки привязки в локальной панели называется **«Подготовить привязку iPhone по QR-коду»**.
+
+Поля публичного доступа:
+
+- `publicUrl` — **эффективный** публичный адрес, который будет использован в QR: URL туннеля Cloudflare, если `tunnel.state == "running"`, иначе сохранённый `public_relay_url` (LAN-адрес или собственный relay). `relay.publicUrl` — сохранённое значение из конфигурации.
+- `tunnel` — `{enabled:boolean, state:"disabled"|"starting"|"running"|"error"|"stopped", url:string|null, error:string|null}`. При `tunnel_enabled=false` — `{enabled:false, state:"disabled", url:null, error:null}`.
+- `POST /api/pairing/start`: если туннель включён, но ещё не готов, агент ждёт URL до 45 с. Если URL не получен, QR строится по `public_relay_url`, а в ответ добавляется `warning` с причиной. В `url` возвращается эффективный адрес (туннель или LAN); фрагмент `#pair=…` содержит E2E-ключ и на сервер не отправляется.
+- События `tunnel_started` / `tunnel_error` пишутся в `audit.jsonl` и видны в `/api/audit`.
+
+## 7. Формат конфигурации агента
+
+Файл `config.json` в каталоге данных (по умолчанию `%APPDATA%\ExityRemoteAI`; переопределяется `EXITY_AGENT_DATA_DIR` — служба `install-service.ps1` использует `.local-data\agent`):
+
+```json
+{
+  "device_id": "uuid", "device_name": "DESKTOP-…", "device_token": "base64url",
+  "e2e_key": "base64url(32 bytes)", "local_admin_token": "base64url",
+  "relay_url": "ws://127.0.0.1:8787/ws", "relay_http_url": "http://127.0.0.1:8787",
+  "public_relay_url": "http://192.168.0.119:8787", "local_ui_port": 8790,
+  "remote_enabled": true, "deepseek_api_key_dpapi": "base64|null",
+  "deepseek_base_url": "https://api.deepseek.com", "deepseek_model": "deepseek-chat",
+  "workspace_dir": "C:\\Users\\<user>\\Documents\\Exity AI Projects",
+  "tunnel_enabled": false, "cloudflared_path": ""
+}
+```
+
+- `tunnel_enabled` (bool, по умолчанию `false`) — запускать ли Cloudflare Quick Tunnel (`cloudflared tunnel --url <relay_http_url> --no-autoupdate --protocol http2`) и использовать выданный `https://<random>.trycloudflare.com` как публичный адрес для QR. `cloudflared_path` (строка, по умолчанию пусто) — явный путь к `cloudflared.exe`; пустое значение означает автопоиск: `<root>/bin/cloudflared.exe` → PATH → `Program Files\cloudflared\cloudflared.exe`.
+- Журнал cloudflared: `<data_dir>/logs/cloudflared.log`: у службы (`install-service.ps1`) каталог данных — `.local-data\agent`, поэтому журнал лежит в `.local-data\agent\logs\cloudflared.log`; при прямом запуске — `%APPDATA%\ExityRemoteAI\logs\cloudflared.log`.
+
+Переменные окружения (приоритет над файлом): `EXITY_AGENT_DATA_DIR`, `EXITY_RELAY_WS_URL`, `EXITY_RELAY_HTTP_URL`, `EXITY_PUBLIC_RELAY_URL`, `EXITY_LOCAL_UI_PORT`, `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DEEPSEEK_MODEL`, `EXITY_TUNNEL_ENABLED` (`1/true/yes/on` — включить, `0/false/no/off` — выключить), `EXITY_CLOUDFLARED_PATH`.
+
+## 8. Формат relay-конфигурации
+
+`EXITY_RELAY_DATA_DIR` (по умолчанию `./data`), `EXITY_RELAY_HOST` (`0.0.0.0`), `EXITY_RELAY_PORT` (`8787`), `EXITY_RELAY_STATIC_DIR` (сборка PWA; по умолчанию `apps/mobile/dist`), `EXITY_RELAY_DB_PATH` (по умолчанию `<data>/relay.db`).

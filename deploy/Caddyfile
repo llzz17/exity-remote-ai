@@ -1,0 +1,19 @@
+# EXITY REMOTE AI — reverse proxy with automatic HTTPS (Let's Encrypt).
+#
+# The domain comes from the environment: deploy/.env -> EXITY_PUBLIC_DOMAIN.
+# Caddy obtains and renews the certificate automatically (ports 80/443 must be
+# reachable from the internet). WebSocket upgrades (GET /ws) are proxied
+# transparently by Caddy v2 — no extra directives are needed.
+#
+# Security headers (CSP, nosniff, X-Frame-Options, Referrer-Policy,
+# Permissions-Policy) are set by the relay application itself.
+
+{$EXITY_PUBLIC_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy relay:8787
+
+	log {
+		output stdout
+		format console
+	}
+}

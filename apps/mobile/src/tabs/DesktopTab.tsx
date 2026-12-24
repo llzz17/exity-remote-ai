@@ -1,0 +1,237 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Eye, Gauge, Hand, MousePointer2 } from 'lucide-react';
+import { aspectOf, clamp } from '../lib/format';
+import { newRequestId } from '../lib/utils';
+import { useExity } from '../state/ExityProvider';
+import { streamStore } from '../state/streamStore';
+import { ControlDock } from './desktop/ControlDock';
+import { ScreenView, type DesktopMode, type PlaceholderKind } from './desktop/ScreenView';
+import { Touchpad } from './desktop/Touchpad';
+
+interface DesktopTabProps {
+  active: boolean;
+}
+
+const MODES: { key: DesktopMode; label: string; icon: typeof MousePointer2 }[] = [
+  { key: 'touchpad', label: 'Тачпад', icon: MousePointer2 },
+  { key: 'screen', label: 'Экран', icon: Hand },
+  { key: 'view', label: 'Просмотр', icon: Eye },
+];
+
+const QUALITY = 58;
+const TARGET_FPS = 30;
+const MODE_STORAGE_KEY = 'exity.desktop.mode';
+
+function loadMode(): DesktopMode {
+  try {
+    const value = localStorage.getItem(MODE_STORAGE_KEY);
+    if (value === 'touchpad' || value === 'screen' || value === 'view') return value;
+  } catch {
+    /* ignore */
+  }
+  return 'touchpad';
+}
+
+function streamDimensions(): { maxWidth: number; maxHeight: number } {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const maxWidth = clamp(Math.round(window.innerWidth * dpr * 1.2), 640, 1280);
+  const maxHeight = 900;
+  return { maxWidth, maxHeight };
+}
+
+/**
+ * Tab 1 — Desktop: live screen stream (requested only while this tab is active),
+ * three control modes, virtual touchpad, virtual mouse/keyboard dock.
+ */
+export function DesktopTab({ active }: DesktopTabProps) {
+  const { state, enabled: controlsEnabled, send, sendInput } = useExity();
+  const [mode, setMode] = useState<DesktopMode>(loadMode);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+
+  const screenRef = useRef(state.screen);
+  screenRef.current = state.screen;
+  const rttRef = useRef(state.rttMs);
+  rttRef.current = state.rttMs;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+
+  const streaming =
+    active && state.connection === 'connected' && state.agentOnline && state.remoteEnabled;
+
+  /* ---- stream lifecycle: only while Desktop is active and controls are allowed ---- */
+  useEffect(() => {
+    if (!streaming) {
+      streamStore.clear();
+      return;
+    }
+    let cancelled = false;
+    let streamOn = false;
+    let feedbackTimer: number | null = null;
+
+    const stopFeedback = () => {
+      if (feedbackTimer !== null) {
+        window.clearInterval(feedbackTimer);
+        feedbackTimer = null;
+      }
+    };
+
+    const start = () => {
+      if (streamOn || cancelled) return;
+      streamOn = true;
+      const { maxWidth, maxHeight } = streamDimensions();
+      send({
+        t: 'stream_start',
+        requestId: newRequestId('stream'),
+        maxWidth,
+        maxHeight,
+        quality: QUALITY,
+        maxFps: TARGET_FPS,
+      });
+      stopFeedback();
+      feedbackTimer = window.setInterval(() => {
+        if (!streamOn || document.hidden) return;
+        const rttMs = rttRef.current;
+        send({
+          t: 'stream_feedback',
+          recvFps: streamStore.recvFps(),
+          targetFps: TARGET_FPS,
+          ...(rttMs !== null ? { rttMs } : {}),
+        });
+      }, 1000);
+    };
+
+    const stop = () => {
+      if (!streamOn) return;
+      streamOn = false;
+      stopFeedback();
+      send({ t: 'stream_stop' });
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+
+    start();
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      stop();
+      streamStore.clear();
+    };
+  }, [streaming, send]);
+
+  /* ---- leaving the tab closes the virtual keyboard ---- */
+  useEffect(() => {
+    if (!active) setKeyboardOpen(false);
+  }, [active]);
+
+  /* ---- close the keyboard if controls get disabled ---- */
+  useEffect(() => {
+    if (!controlsEnabled) setKeyboardOpen(false);
+  }, [controlsEnabled]);
+
+  const changeMode = useCallback((next: DesktopMode) => {
+    setMode(next);
+    try {
+      localStorage.setItem(MODE_STORAGE_KEY, next);
+    } catch {
+      /* ignore quota / privacy mode */
+    }
+  }, []);
+
+  const aspect = useMemo(() => aspectOf(state.screen.width, state.screen.height), [state.screen.width, state.screen.height]);
+
+  /* ---- placeholder when the stream cannot run ---- */
+  let placeholderKind: PlaceholderKind | null = null;
+  let placeholderTitle = '';
+  let placeholderHint = '';
+  if (state.connection !== 'connected') {
+    placeholderKind = 'connecting';
+    placeholderTitle = state.connection === 'error' ? 'Нет подключения к компьютеру' : 'Подключение к компьютеру…';
+    placeholderHint =
+      state.connection === 'error'
+        ? 'Привязка недействительна. Отсканируйте новый QR-код из панели агента на компьютере.'
+        : 'Устанавливаем защищённое соединение через relay.';
+  } else if (!state.agentOnline) {
+    placeholderKind = 'offline';
+    placeholderTitle = 'Компьютер не в сети';
+    placeholderHint = 'Агент EXITY на компьютере не запущен или потерял связь. Подключение восстановится автоматически.';
+  } else if (state.remoteKnown && !state.remoteEnabled) {
+    placeholderKind = 'paused';
+    placeholderTitle = 'Удалённый доступ приостановлен на компьютере';
+    placeholderHint = 'Включите удалённый доступ в панели агента на компьютере — поток и управление возобновятся автоматически.';
+  }
+
+  return (
+    <section
+      className={`tab-panel desktop-tab ${active ? 'is-active' : ''}`}
+      hidden={!active}
+      aria-hidden={!active}
+    >
+      <div className="desktop-topbar">
+        <div className="segmented" role="group" aria-label="Режим управления">
+          {MODES.map((item) => {
+            const Icon = item.icon;
+            const selected = mode === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                className={`seg-btn ${selected ? 'is-active' : ''}`}
+                aria-pressed={selected}
+                onClick={() => changeMode(item.key)}
+              >
+                <Icon size={15} strokeWidth={2.2} aria-hidden="true" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        <span className="meta-chip" title="Задержка соединения (ping → pong)">
+          <Gauge size={13} strokeWidth={2.2} aria-hidden="true" />
+          {state.rttMs !== null ? `${state.rttMs} мс` : '—'}
+        </span>
+      </div>
+
+      <div className="desktop-body">
+        <ScreenView
+          mode={mode}
+          live={streaming}
+          enabled={controlsEnabled}
+          sendInput={sendInput}
+          placeholderKind={placeholderKind}
+          placeholderTitle={placeholderTitle}
+          placeholderHint={placeholderHint}
+        />
+
+        {mode === 'touchpad' && !keyboardOpen ? (
+          <Touchpad enabled={controlsEnabled} aspect={aspect} sendInput={sendInput} />
+        ) : null}
+
+        {mode === 'screen' && !keyboardOpen ? (
+          <div className="desktop-tip">
+            <Hand size={14} strokeWidth={2.2} aria-hidden="true" />
+            Касание — клик · удерживайте и ведите — перетаскивание · два пальца — масштаб · касание двумя пальцами — ПКМ
+          </div>
+        ) : null}
+
+        {mode === 'view' && !keyboardOpen ? (
+          <div className="desktop-tip">
+            <Eye size={14} strokeWidth={2.2} aria-hidden="true" />
+            Режим просмотра: ввод не отправляется. Щипок — масштаб, двойное касание — 1× ↔ 2×.
+          </div>
+        ) : null}
+      </div>
+
+      <ControlDock
+        enabled={controlsEnabled}
+        keyboardOpen={keyboardOpen}
+        onKeyboardOpenChange={setKeyboardOpen}
+        sendInput={sendInput}
+      />
+    </section>
+  );
+}

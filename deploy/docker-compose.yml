@@ -1,0 +1,71 @@
+# EXITY REMOTE AI — relay + Caddy (automatic HTTPS) for a VPS.
+#
+#   cd deploy
+#   cp .env.example .env      # set EXITY_PUBLIC_DOMAIN=relay.example.com
+#   docker compose up -d --build
+#   curl https://relay.example.com/api/health
+#
+# The relay is NOT published to the host: only Caddy listens on 80/443 and
+# proxies to relay:8787 over the private compose network.
+name: exity-remote-ai
+
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: deploy/relay.Dockerfile
+    image: exity-relay:1.0.0
+    restart: unless-stopped
+    environment:
+      EXITY_RELAY_DATA_DIR: /data
+      EXITY_RELAY_STATIC_DIR: /app/static
+      EXITY_RELAY_HOST: 0.0.0.0
+      EXITY_RELAY_PORT: "8787"
+      EXITY_RELAY_LOG_LEVEL: INFO
+    volumes:
+      - relay_data:/data
+    expose:
+      - "8787" # internal network only (no host port mapping)
+    networks:
+      exity:
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=3).status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    depends_on:
+      relay:
+        condition: service_healthy
+    environment:
+      # Required: public DNS name pointing at this server (A/AAAA record).
+      EXITY_PUBLIC_DOMAIN: ${EXITY_PUBLIC_DOMAIN:?Set EXITY_PUBLIC_DOMAIN in deploy/.env}
+    ports:
+      - "80:80" # ACME HTTP-01 + redirect to HTTPS
+      - "443:443" # HTTPS / WSS (WebSocket works through Caddy by default)
+      - "443:443/udp" # HTTP/3 (optional)
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data # certificates and ACME account
+      - caddy_config:/config
+    networks:
+      exity:
+
+volumes:
+  relay_data: # /data inside the relay container: relay.db (SQLite, WAL)
+  caddy_data:
+  caddy_config:
+
+networks:
+  exity:
+    driver: bridge

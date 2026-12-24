@@ -1,0 +1,1125 @@
+"""Ядро агента: связывает relay, E2E, экран, ввод, файлы, AI и локальную панель."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import logging
+import os
+import platform
+import threading
+import time
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
+
+from .approval import ApprovalManager
+from .config import AgentConfig, ConfigError
+from .crypto import (
+    CryptoError,
+    build_pairing_url,
+    decrypt_json,
+    encrypt_frame,
+    encrypt_json,
+    generate_pairing,
+)
+from .errors import ActionError, PairingError
+from .files import FileManager, FileManagerError
+from .relay_client import RelayClient, RelayError
+
+logger = logging.getLogger("exity.runtime")
+
+try:  # версия пакета
+    from . import __version__ as AGENT_VERSION
+except Exception:  # pragma: no cover
+    AGENT_VERSION = "1.0.0"
+
+MIN_STREAM_QUALITY = 35
+MAX_STREAM_QUALITY = 72
+STREAM_DEBOUNCE_SECONDS = 2.0
+FILE_TASKS_LIMIT = 64
+
+
+def _as_int(value: Any, default: int, low: int, high: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    if isinstance(value, bool):
+        return default
+    return max(low, min(high, number))
+
+
+def _as_float(value: Any, default: float, low: float, high: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if isinstance(value, bool) or number != number or number in (float("inf"), float("-inf")):
+        return default
+    return max(low, min(high, number))
+
+
+class AuditLog:
+    """Журнал действий агента (JSON Lines), только для владельца."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+
+    def append(self, kind: str, summary: str, meta: dict[str, Any] | None = None) -> None:
+        entry: dict[str, Any] = {"ts": int(time.time() * 1000), "kind": str(kind)[:40], "summary": str(summary)[:500]}
+        if meta:
+            safe_meta: dict[str, Any] = {}
+            for key, value in list(meta.items())[:12]:
+                if isinstance(value, (str, int, float, bool)) or value is None:
+                    safe_meta[str(key)[:40]] = value[:300] if isinstance(value, str) else value
+            if safe_meta:
+                entry["meta"] = safe_meta
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        try:
+            with self._lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.path, "a", encoding="utf-8") as fh:
+                    fh.write(line)
+        except OSError as exc:
+            logger.warning("Не удалось записать аудит: %s", exc)
+
+    def tail(self, limit: int = 50) -> list[dict[str, Any]]:
+        limit = max(1, min(200, int(limit)))
+        try:
+            with self._lock:
+                if not self.path.exists():
+                    return []
+                with open(self.path, "r", encoding="utf-8", errors="replace") as fh:
+                    lines = fh.readlines()
+        except OSError as exc:
+            logger.warning("Не удалось прочитать аудит: %s", exc)
+            return []
+        result: list[dict[str, Any]] = []
+        for line in reversed(lines):
+            if len(result) >= limit:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entry, dict):
+                result.append(entry)
+        return result
+
+
+class AgentRuntime:
+    """Среда выполнения агента. Компоненты можно подменять в тестах."""
+
+    def __init__(
+        self,
+        config: AgentConfig,
+        *,
+        capture: Any | None = None,
+        inputs: Any | None = None,
+        file_manager: FileManager | None = None,
+        tools: Any | None = None,
+        orchestrator: Any | None = None,
+        relay: RelayClient | None = None,
+        executor: Any | None = None,
+        stream_start: Any | None = None,
+        ai_client_factory: Any | None = None,
+    ) -> None:
+        self.config = config
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self._key = config.e2e_key_bytes
+        self._stopping = False
+        self._phones_online = 0
+        self._relay_connected = False
+        self.audit = AuditLog(config.audit_path)
+
+        if capture is None:
+            from .capture import ScreenCapture
+            capture = ScreenCapture(on_frame=self._on_frame_thread, on_error=self._on_capture_error)
+        self.capture = capture
+        if inputs is None:
+            from .input_controller import InputController
+            inputs = InputController()
+        self.inputs = inputs
+        self.files = file_manager or FileManager(config.data_dir, config.workspace_dir)
+        if tools is None:
+            from .system_tools import SystemTools
+            tools = SystemTools(config.data_dir / "screenshots")
+        self.tools = tools
+
+        self.relay = relay or RelayClient(
+            config,
+            on_message=self._handle_relay_message,
+            on_state=self._on_relay_state,
+        )
+
+        self.approvals = ApprovalManager(
+            self._send_encrypted,
+            timeout_seconds=120.0,
+            is_available=self._approval_available,
+            audit=self.audit.append,
+        )
+
+        self._active_ai_request_id: str | None = None
+        self._executor = executor
+        if orchestrator is None:
+            from .orchestrator import AIOrchestrator
+            from .tool_executor import ToolExecutor
+            if self._executor is None:
+                self._executor = ToolExecutor(
+                    self.tools,
+                    str(self.files.workspace_dir),
+                    str(config.data_dir),
+                    self._request_tool_approval,
+                    workspace_provider=lambda: str(self.files.workspace_dir),
+                    data_dir_provider=lambda: str(config.data_dir),
+                )
+            orchestrator = AIOrchestrator(
+                data_dir=config.data_dir,
+                emit=self._ai_emit,
+                request_approval=self._ai_request_approval,
+                tools=self.tools,
+                get_settings=self._ai_settings,
+                client_factory=ai_client_factory,
+            )
+        self.orchestrator = orchestrator
+
+        # Stream state
+        self._stream_active = False
+        self._stream_settings: Any | None = None
+        self._base_quality = 58
+        self._current_quality = 58
+        self._last_quality_change = 0.0
+        self._latest_frame: tuple[dict[str, Any], bytes] | None = None
+        self._frame_event = asyncio.Event()
+        self._frame_sender_task: asyncio.Task[None] | None = None
+        self._stream_lock = asyncio.Lock()
+        self._pairing: dict[str, Any] | None = None
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self.tunnel: Any | None = None
+        self._tunnel_error: str | None = None
+        self._last_tunnel_report: tuple[str, str | None] | None = None
+
+    # =====================================================================
+    # Управление жизненным циклом
+    # =====================================================================
+    async def start(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self._stopping = False
+        self._frame_sender_task = asyncio.create_task(self._frame_sender_loop(), name="exity-frame-sender")
+        self.relay.start()
+        await self._start_tunnel()
+
+    async def _start_tunnel(self) -> None:
+        """Запустить Cloudflare Quick Tunnel, если он включён в конфигурации."""
+        if not self.config.tunnel_enabled:
+            return
+        from .tunnel import CloudflaredTunnel, find_cloudflared
+
+        roots = [Path.cwd(), Path(__file__).resolve().parents[3], Path(self.config.data_dir)]
+        binary = find_cloudflared(self.config.cloudflared_path or None, roots=roots)
+        if binary is None:
+            self._tunnel_error = (
+                "cloudflared не найден (ожидается bin\\cloudflared.exe). "
+                "QR-код будет использовать локальный адрес."
+            )
+            logger.warning(self._tunnel_error)
+            self.audit.append("tunnel_error", "Не найден cloudflared", {})
+            self._last_tunnel_report = ("error", self._tunnel_error)
+            return
+        target = (self.config.relay_http_url or "http://127.0.0.1:8787").rstrip("/")
+        tunnel = CloudflaredTunnel(
+            target,
+            binary=binary,
+            log_path=self.config.data_dir / "logs" / "cloudflared.log",
+            on_change=self._on_tunnel_status,
+            startup_timeout=45.0,
+        )
+        self.tunnel = tunnel
+        await tunnel.start()
+
+    def _on_tunnel_status(self, status: Any) -> None:
+        report = (str(status.state), status.url or status.error)
+        if report == self._last_tunnel_report:
+            return
+        self._last_tunnel_report = report
+        if status.state == "running" and status.url:
+            logger.info("Публичный туннель Cloudflare запущен: %s", status.url)
+            try:
+                self.audit.append("tunnel_started", "Публичный туннель Cloudflare запущен", {"url": status.url})
+            except Exception:
+                logger.exception("Не удалось записать событие аудита туннеля")
+            if self.loop is not None:
+                try:
+                    self._spawn(self._broadcast_status())
+                except Exception:
+                    pass
+        elif status.state == "error":
+            logger.warning("Туннель Cloudflare: %s", status.error or "неизвестная ошибка")
+            try:
+                self.audit.append("tunnel_error", "Ошибка публичного туннеля Cloudflare", {"error": status.error or ""})
+            except Exception:
+                logger.exception("Не удалось записать событие аудита туннеля")
+
+    def tunnel_info(self) -> dict[str, Any]:
+        if not self.config.tunnel_enabled:
+            return {"enabled": False, "state": "disabled", "url": None, "error": None}
+        if self.tunnel is not None:
+            status = self.tunnel.status
+            return {
+                "enabled": True,
+                "state": status.state,
+                "url": status.url,
+                "error": status.error,
+            }
+        return {
+            "enabled": True,
+            "state": "error",
+            "url": None,
+            "error": self._tunnel_error or "Туннель ещё не запущен",
+        }
+
+    def effective_public_url(self) -> str:
+        info = self.tunnel_info()
+        if info["state"] == "running" and info.get("url"):
+            return str(info["url"]).rstrip("/")
+        return (self.config.public_relay_url or "").strip().rstrip("/")
+
+    async def stop(self) -> None:
+        if self._stopping:
+            return
+        self._stopping = True
+        try:
+            await self._stop_stream(notify=False)
+        except Exception:
+            logger.exception("Ошибка остановки потока экрана")
+        self.approvals.deny_all("shutdown")
+        if self.tunnel is not None:
+            try:
+                await self.tunnel.stop()
+            except Exception:
+                logger.exception("Ошибка остановки туннеля Cloudflare")
+            self.tunnel = None
+        try:
+            await self.orchestrator.aclose()
+        except Exception:
+            logger.exception("Ошибка остановки AI-оркестратора")
+        sender = self._frame_sender_task
+        self._frame_sender_task = None
+        if sender is not None and not sender.done():
+            sender.cancel()
+            try:
+                await sender
+            except (asyncio.CancelledError, Exception):
+                pass
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        self._tasks.clear()
+        try:
+            await self.relay.close()
+        except Exception:
+            logger.exception("Ошибка закрытия relay-клиента")
+        self._relay_connected = False
+        self._phones_online = 0
+
+    def _spawn(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)  # type: ignore[arg-type]
+        self._tasks.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._tasks.discard(t)
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                logger.error("Фоновая задача завершилась с ошибкой: %s", type(exc).__name__, exc_info=exc)
+
+        task.add_done_callback(_done)
+        return task
+
+    # =====================================================================
+    # Отправка / шифрование
+    # =====================================================================
+    async def _send_encrypted(self, message: dict[str, Any]) -> bool:
+        if not self.relay.connected:
+            return False
+        try:
+            payload = encrypt_json(self._key, self.config.device_id, message)
+        except CryptoError:
+            logger.exception("Не удалось зашифровать исходящее сообщение")
+            return False
+        return await self.relay.send_json({"type": "data", "payload": payload})
+
+    def _screen_dims(self) -> tuple[int, int]:
+        try:
+            width, height = self.capture.screen_size()
+            width, height = int(width), int(height)
+            if width > 0 and height > 0:
+                return width, height
+        except Exception:
+            logger.debug("Не удалось получить размер экрана", exc_info=True)
+        return 1920, 1080
+
+    def _ai_status_block(self) -> dict[str, Any]:
+        return {
+            "configured": self.config.api_configured(),
+            "model": self.config.deepseek_model,
+            "busy": bool(getattr(self.orchestrator, "busy", False)),
+        }
+
+    def _build_hello(self) -> dict[str, Any]:
+        width, height = self._screen_dims()
+        return {
+            "t": "hello",
+            "protocol": 1,
+            "deviceId": self.config.device_id,
+            "deviceName": self.config.device_name,
+            "version": AGENT_VERSION,
+            "os": platform.platform(),
+            "screen": {"width": width, "height": height},
+            "remoteEnabled": self.config.remote_enabled,
+            "ai": {
+                "configured": self.config.api_configured(),
+                "model": self.config.deepseek_model,
+                "workspace": str(self.files.workspace_dir),
+            },
+            "stream": {"active": self._stream_active},
+        }
+
+    def _build_status(self) -> dict[str, Any]:
+        width, height = self._screen_dims()
+        ai = self._ai_status_block()
+        ai["workspace"] = str(self.files.workspace_dir)
+        stream: dict[str, Any] = {"active": self._stream_active}
+        settings = self._stream_settings
+        if settings is not None:
+            stream["fps"] = float(getattr(settings, "max_fps", 14.0))
+            stream["width"] = int(getattr(settings, "max_width", 960))
+            stream["height"] = int(getattr(settings, "max_height", 540))
+            stream["quality"] = int(self._current_quality)
+        return {
+            "t": "status",
+            "remoteEnabled": self.config.remote_enabled,
+            "screen": {"width": width, "height": height},
+            "ai": ai,
+            "stream": stream,
+        }
+
+    async def _broadcast_status(self) -> None:
+        if not self.relay.connected:
+            return
+        try:
+            await self._send_encrypted(self._build_status())
+        except Exception:
+            logger.exception("Не удалось отправить статус")
+
+    def _schedule_status(self, delay: float = 0.05) -> None:
+        async def _later() -> None:
+            await asyncio.sleep(delay)
+            await self._broadcast_status()
+        self._spawn(_later())
+
+    # =====================================================================
+    # Relay: входящие события
+    # =====================================================================
+    async def _on_relay_state(self, connected: bool, error: str | None) -> None:
+        self._relay_connected = connected
+        if connected:
+            logger.info("Relay подключён")
+            return
+        if error:
+            logger.info("Relay недоступен: %s", error)
+        if self._phones_online:
+            await self._no_phones("relay_disconnected")
+        else:
+            self._phones_online = 0
+
+    async def _handle_relay_message(self, msg: dict[str, Any]) -> None:
+        kind = msg.get("type")
+        if kind == "auth_ok":
+            phones = msg.get("phonesOnline", 0)
+            self._phones_online = phones if isinstance(phones, int) and phones >= 0 else 0
+            self._relay_connected = True
+            return
+        if kind == "presence":
+            phones = msg.get("phonesOnline", 0)
+            await self._set_phones_online(phones if isinstance(phones, int) and phones >= 0 else 0)
+            return
+        if kind != "data":
+            return
+        if msg.get("from") != "mobile":
+            return
+        payload = msg.get("payload")
+        try:
+            inner = decrypt_json(self._key, self.config.device_id, payload)
+        except CryptoError as exc:
+            logger.warning("Отброшено сообщение, не прошедшее расшифровку: %s", exc)
+            return
+        try:
+            await self._handle_client_message(inner)
+        except Exception:
+            logger.exception("Ошибка обработки сообщения телефона (t=%r)", inner.get("t"))
+            request_id = inner.get("requestId")
+            if isinstance(request_id, str) and request_id:
+                try:
+                    await self._send_encrypted({
+                        "t": "error", "requestId": request_id, "code": "internal_error",
+                        "message": "Внутренняя ошибка агента. Подробности в журнале на компьютере.",
+                    })
+                except Exception:
+                    pass
+
+    async def _set_phones_online(self, count: int) -> None:
+        previous = self._phones_online
+        self._phones_online = max(0, int(count))
+        if self._phones_online == 0 and previous > 0:
+            await self._no_phones("no_phones")
+
+    async def _no_phones(self, reason: str) -> None:
+        """Телефон отключился: остановить поток, отклонить подтверждения, прервать AI."""
+        self._phones_online = 0
+        try:
+            await self._stop_stream(notify=False)
+        except Exception:
+            logger.exception("Ошибка остановки потока при отключении телефона")
+        self.approvals.deny_all(reason)
+        if getattr(self.orchestrator, "busy", False):
+            try:
+                await self.orchestrator.cancel()
+            except Exception:
+                logger.exception("Ошибка отмены AI-задачи")
+
+    # =====================================================================
+    # Поток экрана
+    # =====================================================================
+    def _on_frame_thread(self, header: dict[str, Any], jpeg: bytes) -> None:
+        loop = self.loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._set_latest_frame, header, jpeg)
+        except RuntimeError:
+            pass
+
+    def _set_latest_frame(self, header: dict[str, Any], jpeg: bytes) -> None:
+        if not self._stream_active or not self.config.remote_enabled or self._stopping:
+            return
+        self._latest_frame = (header, jpeg)
+        self._frame_event.set()
+
+    def _on_capture_error(self, message: str) -> None:
+        logger.warning("Ошибка захвата экрана: %s", message)
+
+    async def _frame_sender_loop(self) -> None:
+        try:
+            while True:
+                await self._frame_event.wait()
+                self._frame_event.clear()
+                if not (self._stream_active and self.config.remote_enabled and self.relay.connected and self._phones_online > 0):
+                    continue
+                frame = self._latest_frame
+                if frame is None:
+                    continue
+                header, jpeg = frame
+                try:
+                    blob = encrypt_frame(self._key, self.config.device_id, header, jpeg)
+                except CryptoError:
+                    logger.exception("Не удалось зашифровать кадр")
+                    continue
+                try:
+                    await self.relay.send_bytes(blob)
+                except Exception:
+                    logger.debug("Не удалось отправить кадр в relay", exc_info=True)
+        except asyncio.CancelledError:
+            raise
+
+    async def _start_stream(self, msg: dict[str, Any]) -> None:
+        if not self.config.remote_enabled:
+            return
+        from .capture import StreamSettings
+        max_width = _as_int(msg.get("maxWidth"), 960, 320, 1920)
+        max_height = _as_int(msg.get("maxHeight"), 540, 240, 1200)
+        max_fps = _as_float(msg.get("maxFps"), 14.0, 1.0, 30.0)
+        quality = _as_int(msg.get("quality"), 58, MIN_STREAM_QUALITY, MAX_STREAM_QUALITY)
+        settings = StreamSettings(max_width=max_width, max_height=max_height, quality=quality, max_fps=max_fps)
+        async with self._stream_lock:
+            if not self.config.remote_enabled:
+                return
+            self._base_quality = quality
+            self._current_quality = quality
+            self._last_quality_change = 0.0
+            self._stream_settings = settings
+            self._latest_frame = None
+            self._stream_active = True
+            try:
+                await asyncio.to_thread(self.capture.start, settings)
+            except Exception as exc:
+                self._stream_active = False
+                logger.exception("Не удалось запустить захват экрана")
+                await self._send_encrypted({
+                    "t": "error", "code": "stream_failed",
+                    "message": f"Не удалось запустить захват экрана: {type(exc).__name__}.",
+                })
+                return
+        await self._broadcast_status()
+
+    async def _stop_stream(self, *, notify: bool = True) -> None:
+        async with self._stream_lock:
+            was_active = self._stream_active
+            self._stream_active = False
+            self._latest_frame = None
+            try:
+                await asyncio.to_thread(self.capture.stop)
+            except Exception:
+                logger.exception("Не удалось остановить захват экрана")
+            if was_active:
+                logger.info("Поток экрана остановлен")
+        if notify and was_active:
+            await self._broadcast_status()
+
+    def _handle_stream_feedback(self, msg: dict[str, Any]) -> None:
+        settings = self._stream_settings
+        if not self._stream_active or settings is None:
+            return
+        target = float(getattr(settings, "max_fps", 14.0))
+        recv_raw = msg.get("recvFps")
+        recv: float | None = None
+        if isinstance(recv_raw, (int, float)) and not isinstance(recv_raw, bool) and recv_raw == recv_raw:
+            recv = max(0.0, float(recv_raw))
+        rtt: float | None = None
+        rtt_raw = msg.get("rttMs")
+        if isinstance(rtt_raw, (int, float)) and not isinstance(rtt_raw, bool) and rtt_raw == rtt_raw:
+            rtt = max(0.0, float(rtt_raw))
+        now = time.monotonic()
+        quality = self._current_quality
+        new_quality = quality
+        if recv is not None and recv < target * 0.55:
+            new_quality = quality - 8
+        elif rtt is not None and rtt > 350:
+            new_quality = quality - 6
+        elif (recv is None or recv >= target * 0.8) and (rtt is None or rtt < 160):
+            if now - self._last_quality_change > STREAM_DEBOUNCE_SECONDS:
+                new_quality = quality + 3
+        new_quality = max(MIN_STREAM_QUALITY, min(self._base_quality, new_quality))
+        if new_quality != quality:
+            self._current_quality = new_quality
+            self._last_quality_change = now
+            try:
+                self.capture.set_quality(new_quality)
+                logger.debug("Адаптивное качество потока: %s → %s", quality, new_quality)
+            except Exception:
+                logger.debug("Не удалось применить качество потока", exc_info=True)
+
+    # =====================================================================
+    # Входящие сообщения телефона
+    # =====================================================================
+    async def _handle_client_message(self, msg: dict[str, Any]) -> None:
+        t = msg.get("t")
+        if not isinstance(t, str):
+            return
+        request_id = msg.get("requestId") if isinstance(msg.get("requestId"), str) else None
+
+        if t == "ping":
+            await self._send_encrypted({"t": "pong", "ts": msg.get("ts"), "serverTs": int(time.time() * 1000)})
+            return
+        if t == "approval_decision":
+            decision_id = msg.get("id")
+            if isinstance(decision_id, str):
+                self.approvals.handle_decision(decision_id, msg.get("approved"))
+            return
+        if t == "client_hello":
+            await self._send_encrypted(self._build_hello())
+            await self._send_encrypted(self._build_status())
+            if self.config.remote_enabled:
+                await self._send_encrypted({"t": "chat_history", "messages": list(self.orchestrator.history())})
+            return
+
+        if not self.config.remote_enabled:
+            if t == "input":
+                return
+            if t in ("stream_feedback", "stream_stop"):
+                return
+            await self._send_encrypted({
+                "t": "error", "requestId": request_id, "code": "remote_disabled",
+                "message": "Удалённый доступ отключён на компьютере. Включить его можно только в локальной панели агента.",
+            })
+            return
+
+        if t == "stream_start":
+            await self._start_stream(msg)
+        elif t == "stream_stop":
+            await self._stop_stream(notify=True)
+        elif t == "stream_feedback":
+            self._handle_stream_feedback(msg)
+        elif t == "input":
+            try:
+                self.inputs.execute_input(msg)
+            except Exception:
+                logger.debug("Ошибка выполнения ввода", exc_info=True)
+        elif t in (
+            "files_list", "files_preview", "files_mkdir", "files_create", "files_rename",
+            "files_delete", "files_search", "files_set_workspace", "files_reveal",
+        ):
+            if len(self._tasks) < FILE_TASKS_LIMIT:
+                self._spawn(self._handle_files(msg))
+            else:
+                logger.warning("Слишком много одновременных файловых операций — запрос отклонён")
+                await self._send_files_error(t, request_id, "Слишком много одновременных файловых операций. Повторите позже.", op=self._file_op(t))
+        elif t == "ai_chat":
+            if not isinstance(msg.get("text"), str) or not request_id:
+                await self._send_encrypted({
+                    "t": "ai_error", "requestId": request_id or "", "code": "bad_request",
+                    "message": "Некорректный запрос AI: нужен requestId и текст.",
+                })
+                await self._send_encrypted({"t": "ai_done", "requestId": request_id or "", "ok": False})
+                return
+            await self.orchestrator.start_chat(request_id, msg["text"])
+            self._schedule_status(0.05)
+        elif t == "ai_cancel":
+            await self.orchestrator.cancel(request_id)
+            self.approvals.deny_all("ai_cancel")
+            self._schedule_status(0.05)
+        elif t == "ai_clear":
+            self.approvals.deny_all("ai_clear")
+            await self.orchestrator.clear()
+            self._schedule_status(0.05)
+        else:
+            logger.debug("Неизвестный тип сообщения от телефона: %r", t)
+
+    # =====================================================================
+    # Файловый менеджер
+    # =====================================================================
+    @staticmethod
+    def _file_op(t: str) -> str:
+        return {
+            "files_mkdir": "mkdir", "files_create": "create", "files_rename": "rename",
+            "files_delete": "delete", "files_set_workspace": "set_workspace", "files_reveal": "reveal",
+        }.get(t, "unknown")
+
+    async def _send_files_error(self, t: str, request_id: str | None, message: str, *, op: str | None = None, denied: bool = False) -> None:
+        rid = request_id or ""
+        if t == "files_list":
+            await self._send_encrypted({"t": "files_list", "requestId": rid, "ok": False, "error": message})
+        elif t == "files_preview":
+            await self._send_encrypted({"t": "files_preview", "requestId": rid, "ok": False, "error": message})
+        elif t == "files_search":
+            await self._send_encrypted({"t": "files_search", "requestId": rid, "ok": False, "results": [], "error": message})
+        else:
+            payload: dict[str, Any] = {"t": "files_op", "requestId": rid, "op": op or "unknown", "ok": False, "error": message}
+            if denied:
+                payload["denied"] = True
+            await self._send_encrypted(payload)
+
+    async def _files_send(self, t: str, request_id: str | None, data: dict[str, Any], *, op: str | None = None) -> None:
+        payload = {"t": t, "requestId": request_id or "", **data}
+        if op is not None:
+            payload["op"] = op
+        await self._send_encrypted(payload)
+
+    async def _handle_files(self, msg: dict[str, Any]) -> None:
+        t = str(msg.get("t") or "")
+        request_id = msg.get("requestId") if isinstance(msg.get("requestId"), str) else None
+        op = self._file_op(t)
+        path_arg = msg.get("path") if isinstance(msg.get("path"), str) else None
+        try:
+            if t == "files_list":
+                data = await asyncio.to_thread(self.files.list_dir, path_arg)
+                await self._files_send("files_list", request_id, {"ok": True, **data})
+            elif t == "files_preview":
+                if path_arg is None:
+                    raise FileManagerError("Не указан путь к файлу.")
+                data = await asyncio.to_thread(self.files.preview, path_arg)
+                await self._files_send("files_preview", request_id, {"ok": True, **data})
+            elif t == "files_mkdir":
+                name = msg.get("name") if isinstance(msg.get("name"), str) else ""
+                new_path = await asyncio.to_thread(self.files.mkdir, path_arg or "", name)
+                self.audit.append("file_mkdir", f"Создана папка: {new_path[:300]}")
+                await self._files_send("files_op", request_id, {"ok": True, "path": new_path}, op=op)
+            elif t == "files_create":
+                name = msg.get("name") if isinstance(msg.get("name"), str) else ""
+                content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+                new_path = await asyncio.to_thread(self.files.create_file, path_arg or "", name, content)
+                self.audit.append("file_create", f"Создан файл: {new_path[:300]}")
+                await self._files_send("files_op", request_id, {"ok": True, "path": new_path}, op=op)
+            elif t == "files_rename":
+                new_name = msg.get("newName") if isinstance(msg.get("newName"), str) else ""
+                if path_arg is None:
+                    raise FileManagerError("Не указан путь для переименования.")
+                new_path = await asyncio.to_thread(self.files.rename, path_arg, new_name)
+                self.audit.append("file_rename", f"Переименовано: {path_arg[:150]} → {new_path[:150]}")
+                await self._files_send("files_op", request_id, {"ok": True, "path": new_path}, op=op)
+            elif t == "files_delete":
+                await self._files_delete(request_id or "", path_arg, op)
+            elif t == "files_search":
+                root = msg.get("root") if isinstance(msg.get("root"), str) else ""
+                query = msg.get("query") if isinstance(msg.get("query"), str) else ""
+                data = await asyncio.to_thread(self.files.search, root, query)
+                await self._files_send("files_search", request_id, {"ok": True, **data})
+            elif t == "files_set_workspace":
+                if path_arg is None:
+                    raise FileManagerError("Не указан путь к папке.")
+                new_path = await asyncio.to_thread(self.files.set_workspace, path_arg)
+                self.config.workspace_dir = new_path
+                try:
+                    self.config.save()
+                except ConfigError as exc:
+                    logger.warning("Не удалось сохранить рабочую папку: %s", exc)
+                self.audit.append("workspace_changed", f"Рабочая папка AI: {new_path[:300]}")
+                await self._files_send("files_op", request_id, {"ok": True, "path": new_path}, op=op)
+                await self._broadcast_status()
+            elif t == "files_reveal":
+                if path_arg is None:
+                    raise FileManagerError("Не указан путь.")
+                await asyncio.to_thread(self.files.reveal, path_arg)
+                await self._files_send("files_op", request_id, {"ok": True, "path": path_arg}, op=op)
+        except FileManagerError as exc:
+            await self._send_files_error(t, request_id, str(exc), op=op)
+        except Exception:
+            logger.exception("Ошибка файловой операции %s", t)
+            await self._send_files_error(t, request_id, "Внутренняя ошибка файловой операции.", op=op)
+
+    def _is_service_path(self, resolved: Path) -> bool:
+        data_dir = self.config.data_dir.resolve()
+        try:
+            resolved.relative_to(data_dir)
+            return True
+        except ValueError:
+            return False
+
+    async def _files_delete(self, request_id: str, path_arg: str | None, op: str) -> None:
+        rid = request_id
+        if not path_arg or not path_arg.strip():
+            await self._send_files_error("files_delete", rid, "Не указан путь для удаления.", op=op)
+            return
+        try:
+            resolved = Path(path_arg).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            await self._send_files_error("files_delete", rid, "Некорректный путь.", op=op)
+            return
+        if self._is_service_path(resolved):
+            await self._send_files_error("files_delete", rid, "Доступ к служебной папке агента запрещён.", op=op)
+            return
+        try:
+            protected = self.files.is_protected_for_delete(resolved)
+        except Exception:
+            protected = True
+        if protected:
+            await self._send_files_error("files_delete", rid, "Этот путь защищён от удаления.", op=op)
+            return
+        if not os.path.lexists(resolved):
+            await self._send_files_error("files_delete", rid, "Файл или папка не найдены.", op=op)
+            return
+        is_dir = resolved.is_dir()
+        title = "Удалить папку на компьютере?" if is_dir else "Удалить файл на компьютере?"
+        detail = str(resolved)
+        if is_dir:
+            detail += "\nПапка будет удалена вместе со всем содержимым без возможности восстановления."
+        approved = await self.approvals.request(
+            kind="file_delete", title=title, detail=detail, risk="high", context_id=request_id,
+        )
+        if not approved:
+            await self._send_files_error("files_delete", rid, "Удаление отклонено владельцем.", op=op, denied=True)
+            return
+        try:
+            await asyncio.to_thread(self.files.delete, str(resolved))
+        except FileManagerError as exc:
+            await self._send_files_error("files_delete", rid, str(exc), op=op)
+            return
+        self.audit.append("file_delete", f"Удалено: {str(resolved)[:300]}", {"via": "files"})
+        await self._files_send("files_op", rid, {"ok": True, "path": str(resolved)}, op=op)
+
+    # =====================================================================
+    # AI: события, настройки, подтверждения
+    # =====================================================================
+    def _ai_settings(self) -> dict[str, Any]:
+        return {
+            "api_key": self.config.api_key(),
+            "model": self.config.deepseek_model,
+            "base_url": self.config.deepseek_base_url,
+            "workspace_dir": str(self.files.workspace_dir),
+        }
+
+    def _approval_available(self) -> bool:
+        return bool(self.config.remote_enabled and self.relay.connected and self._phones_online > 0)
+
+    async def _ai_emit(self, event: dict[str, Any]) -> None:
+        if not isinstance(event, dict):
+            return
+        t = event.get("t")
+        request_id = event.get("requestId")
+        if isinstance(request_id, str) and request_id:
+            if t in ("ai_status", "ai_delta", "ai_tool_start", "ai_tool_end", "ai_screenshot"):
+                self._active_ai_request_id = request_id
+        if t == "ai_tool_end":
+            self.audit.append(
+                "ai_tool",
+                f"{event.get('label') or event.get('tool')}: {event.get('summary', '')}"[:480],
+                {"tool": event.get("tool"), "status": event.get("status"), "callId": event.get("callId")},
+            )
+        elif t == "ai_error":
+            self.audit.append("ai_error", str(event.get("message", ""))[:480], {"code": event.get("code")})
+        elif t == "ai_done":
+            self._active_ai_request_id = None
+            self._schedule_status(0.12)
+        await self._send_encrypted(event)
+
+    async def _ai_request_approval(self, info: dict[str, Any]) -> bool:
+        await self._send_encrypted({
+            "t": "ai_status", "requestId": self._active_ai_request_id or "",
+            "phase": "approval", "label": "Ожидает подтверждения владельца…",
+        })
+        return await self._ask_approval(info)
+
+    async def _request_tool_approval(self, info: dict[str, Any]) -> bool:
+        if self._active_ai_request_id:
+            await self._send_encrypted({
+                "t": "ai_status", "requestId": self._active_ai_request_id,
+                "phase": "approval", "label": "Ожидает подтверждения владельца…",
+            })
+        return await self._ask_approval(info)
+
+    async def _ask_approval(self, info: dict[str, Any]) -> bool:
+        data = info if isinstance(info, dict) else {}
+        try:
+            return await self.approvals.request(
+                kind=str(data.get("kind") or "tool"),
+                title=str(data.get("title") or "Подтверждение действия AI"),
+                detail=str(data.get("detail") or ""),
+                risk=str(data.get("risk") or "high"),
+                tool=data.get("tool") if isinstance(data.get("tool"), str) else None,
+                args_preview=data.get("argsPreview") if isinstance(data.get("argsPreview"), str) else None,
+            )
+        except Exception:
+            logger.exception("Ошибка запроса подтверждения")
+            return False
+
+    # =====================================================================
+    # Локальная панель (API)
+    # =====================================================================
+    def pairing_state(self) -> dict[str, Any]:
+        pairing = self._pairing
+        if not pairing:
+            return {"active": False}
+        if int(time.time() * 1000) >= int(pairing.get("expiresAt", 0)):
+            self._pairing = None
+            return {"active": False}
+        return {
+            "active": True,
+            "expiresAt": pairing["expiresAt"],
+            "url": pairing["url"],
+            "qrDataUrl": pairing.get("qrDataUrl", ""),
+            "warning": pairing.get("warning", ""),
+        }
+
+    async def local_state(self) -> dict[str, Any]:
+        return {
+            "deviceId": self.config.device_id,
+            "deviceName": self.config.device_name,
+            "remoteEnabled": bool(self.config.remote_enabled),
+            "relay": {
+                "url": self.config.relay_url,
+                "httpUrl": self.config.relay_http_url,
+                "publicUrl": self.config.public_relay_url,
+                "connected": bool(self.relay.connected),
+                "lastError": self.relay.last_error,
+            },
+            "publicUrl": self.effective_public_url(),
+            "tunnel": self.tunnel_info(),
+            "phonesOnline": int(self._phones_online),
+            "ai": {
+                "configured": self.config.api_configured(),
+                "model": self.config.deepseek_model,
+                "workspace": str(self.files.workspace_dir),
+            },
+            "pairing": self.pairing_state(),
+            "version": AGENT_VERSION,
+        }
+
+    @staticmethod
+    def _make_qr_data_url(url: str) -> str:
+        import qrcode
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=10,
+            border=3,
+        )
+        qr.add_data(url)
+        qr.make(fit=True)
+        image = qr.make_image(fill_color="#050607", back_color="#ffffff")
+        image = image.convert("RGB") if hasattr(image, "convert") else image
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG", optimize=True)
+        return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
+    async def prepare_pairing(self) -> dict[str, Any]:
+        warning_parts: list[str] = []
+        tunnel_state = self.tunnel_info()
+        if tunnel_state["enabled"]:
+            if tunnel_state["state"] == "running" and tunnel_state.get("url"):
+                public = str(tunnel_state["url"]).strip().rstrip("/")
+            else:
+                tunnel_url: str | None = None
+                if self.tunnel is not None:
+                    try:
+                        tunnel_url = await self.tunnel.wait_ready(timeout=45.0)
+                    except Exception:
+                        tunnel_url = None
+                if tunnel_url:
+                    public = tunnel_url.strip().rstrip("/")
+                else:
+                    public = (self.config.public_relay_url or "").strip().rstrip("/")
+                    detail = self.tunnel_info().get("error") or ""
+                    message = "Публичный туннель Cloudflare не запустился"
+                    if detail:
+                        message += f": {detail}"
+                    message = message.rstrip(".") + (
+                        ". QR-код использует локальный адрес — телефон сможет подключиться только в той же Wi-Fi сети."
+                    )
+                    warning_parts.append(message)
+        else:
+            public = (self.config.public_relay_url or "").strip().rstrip("/")
+        parsed = urlparse(public)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise PairingError(
+                "Не задан корректный public_relay_url (например, https://exity.example.com или http://192.168.0.119:8787). "
+                "Укажите его в переменной EXITY_PUBLIC_RELAY_URL."
+            )
+        pair_id, pair_secret, proof = generate_pairing()
+        try:
+            result = await self.relay.create_pairing(pair_id, proof, ttl_seconds=600)
+        except RelayError as exc:
+            raise PairingError(str(exc)) from exc
+        expires_at = result.get("expiresAt") if isinstance(result, dict) else None
+        if not isinstance(expires_at, int) or expires_at <= int(time.time() * 1000):
+            expires_at = int(time.time() * 1000) + 600_000
+        url = build_pairing_url(
+            public,
+            device_id=self.config.device_id,
+            pair_id=pair_id,
+            pair_secret=pair_secret,
+            e2e_key_b64=self.config.e2e_key,
+            device_name=self.config.device_name,
+        )
+        try:
+            qr_data_url = await asyncio.to_thread(self._make_qr_data_url, url)
+        except Exception as exc:
+            logger.exception("Не удалось сгенерировать QR-код")
+            raise PairingError("Не удалось сгенерировать QR-код для привязки.") from exc
+        host = (parsed.hostname or "").lower()
+        if host in ("localhost", "127.0.0.1", "::1"):
+            warning_parts.append(
+                "Адрес relay указывает на localhost — iPhone не сможет открыть эту ссылку. "
+                "Запустите relay в локальной сети или укажите публичный HTTPS-адрес (EXITY_PUBLIC_RELAY_URL)."
+            )
+        elif parsed.scheme == "http":
+            warning_parts.append(
+                "Ссылка использует HTTP. Приложение откроется в Safari и будет работать, "
+                "но установка на экран «Домой» и встроенный сканер QR требуют HTTPS-адреса relay."
+            )
+        warning = " ".join(part for part in warning_parts if part)
+        self._pairing = {
+            "url": url, "expiresAt": expires_at, "qrDataUrl": qr_data_url, "warning": warning,
+        }
+        self.audit.append("pairing_prepared", "Подготовлена привязка iPhone по QR-коду", {"expiresAt": expires_at})
+        response: dict[str, Any] = {
+            "ok": True, "url": url, "qrDataUrl": qr_data_url, "expiresAt": expires_at,
+        }
+        if warning:
+            response["warning"] = warning
+        return response
+
+    async def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ActionError("Некорректные настройки.")
+        api_key = payload.get("deepseekApiKey")
+        model = payload.get("deepseekModel")
+        workspace = payload.get("workspaceDir")
+        key_changed = False
+        changed: list[str] = []
+        pending_key: str | None = None
+        if isinstance(api_key, str) and api_key.strip():
+            clean_key = api_key.strip()
+            if len(clean_key) > 300 or any(ch.isspace() for ch in clean_key):
+                raise ActionError("Некорректный формат API-ключа DeepSeek (пробелы или слишком длинная строка).")
+            pending_key = clean_key
+        if isinstance(model, str) and model.strip():
+            clean_model = model.strip()
+            if len(clean_model) > 100 or any(ch.isspace() for ch in clean_model):
+                raise ActionError("Некорректное имя модели DeepSeek.")
+            self.config.deepseek_model = clean_model
+            if hasattr(self.config, "_stored"):
+                self.config._stored["deepseek_model"] = clean_model
+            changed.append("model")
+        if isinstance(workspace, str) and workspace.strip():
+            try:
+                new_workspace = await asyncio.to_thread(self.files.set_workspace, workspace.strip())
+            except FileManagerError as exc:
+                raise ActionError(str(exc)) from exc
+            self.config.workspace_dir = new_workspace
+            if hasattr(self.config, "_stored"):
+                self.config._stored["workspace_dir"] = new_workspace
+            changed.append("workspace")
+        if pending_key is not None:
+            try:
+                self.config.set_api_key(pending_key)
+            except Exception as exc:
+                logger.exception("Не удалось защитить ключ DeepSeek через DPAPI")
+                raise ActionError("Не удалось сохранить ключ DeepSeek на этом компьютере.", 500) from exc
+            key_changed = True
+            changed.append("api_key")
+        if changed:
+            try:
+                await asyncio.to_thread(self.config.save)
+            except ConfigError as exc:
+                raise ActionError(str(exc), 500) from exc
+            self.audit.append("settings_updated", "Обновлены настройки: " + ", ".join(changed))
+            await self._broadcast_status()
+        return {
+            "ok": True,
+            "ai": {"configured": self.config.api_configured(), "model": self.config.deepseek_model},
+            "workspace": str(self.files.workspace_dir),
+            "apiKeyChanged": key_changed,
+        }
+
+    async def set_remote_enabled(self, enabled: bool, *, source: str = "panel") -> bool:
+        enabled = bool(enabled)
+        previous = bool(self.config.remote_enabled)
+        self.config.remote_enabled = enabled
+        try:
+            await asyncio.to_thread(self.config.save)
+        except ConfigError as exc:
+            self.config.remote_enabled = previous
+            raise ActionError(str(exc), 500) from exc
+        if not enabled:
+            await self._stop_stream(notify=False)
+            self.approvals.deny_all("remote_disabled")
+            if getattr(self.orchestrator, "busy", False):
+                try:
+                    await self.orchestrator.cancel()
+                except Exception:
+                    logger.exception("Ошибка отмены AI-задачи при выключении доступа")
+        if enabled != previous:
+            self.audit.append("remote_access", ("Удалённый доступ включён" if enabled else "Удалённый доступ выключен") + f" ({source})")
+        await self._broadcast_status()
+        return enabled
+
+    async def revoke_phones(self) -> int:
+        try:
+            await self.relay.ensure_registered()
+            revoked = await self.relay.revoke_phones()
+        except RelayError as exc:
+            raise ActionError(str(exc), 502) from exc
+        self.audit.append("phones_revoked", f"Отозвано устройств: {revoked}")
+        await self._broadcast_status()
+        return revoked
+
+    def audit_entries(self, limit: int = 50) -> list[dict[str, Any]]:
+        return self.audit.tail(limit)

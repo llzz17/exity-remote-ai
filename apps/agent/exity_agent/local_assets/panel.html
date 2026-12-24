@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>EXITY REMOTE AI — панель управления</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/panel.css">
+</head>
+<body>
+  <div class="ambient" aria-hidden="true"></div>
+  <div class="grid-overlay" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 40 40" width="36" height="36" fill="none">
+          <rect x="1" y="1" width="38" height="38" rx="12" fill="#0D0F12" stroke="rgba(200,255,61,.35)"/>
+          <path d="M11 11.5L20 20L29 11.5" stroke="#C8FF3D" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M11 28.5L20 20L29 28.5" stroke="#F3F6F7" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="20" cy="20" r="2.2" fill="#C8FF3D"/>
+        </svg>
+      </span>
+      <div class="brand-text">
+        <span class="brand-name">EXITY</span>
+        <span class="brand-sub">REMOTE AI</span>
+      </div>
+    </div>
+    <div class="status-chips" id="status-chips">
+      <span class="chip" id="chip-relay"><span class="dot"></span><span class="chip-label">Relay</span><span class="chip-value">…</span></span>
+      <span class="chip" id="chip-remote"><span class="dot"></span><span class="chip-label">Доступ</span><span class="chip-value">…</span></span>
+      <span class="chip" id="chip-phone"><span class="dot"></span><span class="chip-label">iPhone</span><span class="chip-value">…</span></span>
+      <span class="chip" id="chip-ai"><span class="dot"></span><span class="chip-label">DeepSeek</span><span class="chip-value">…</span></span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="card hero-card">
+      <div class="eyebrow"><span class="dot dot-lime"></span>Подключение iPhone</div>
+      <h1>Ваш компьютер —<br><span>в кармане.</span></h1>
+      <p class="lead">Экран рабочего стола, тачпад, клавиатура, файлы и DeepSeek AI, который выполняет задачи прямо на этом ПК. Подключение идёт только исходящим защищённым каналом — компьютер не открывает порты в интернет.</p>
+
+      <button type="button" class="btn btn-primary btn-hero" id="pairing-button">
+        <span class="btn-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6.5" y="2.5" width="11" height="19" rx="3"/>
+            <path d="M10.5 5.2h3"/>
+            <path d="M8.5 10.5h2v2h-2zM13.5 10.5h2v2h-2zM8.5 15h2v2h-2z"/>
+            <path d="M13.5 15h2v2h-2z"/>
+          </svg>
+        </span>
+        <span class="btn-text" id="pairing-button-text">Подготовить привязку iPhone по QR-коду</span>
+        <span class="spinner hidden" id="pairing-spinner" aria-hidden="true"></span>
+      </button>
+
+      <div class="alert error hidden" id="pairing-error" role="alert"></div>
+
+      <div class="pairing-empty" id="pairing-empty">
+        <div class="mini-step"><span class="num">01</span><div><strong>Наведите камеру iPhone</strong><p>QR-код откроет приложение EXITY в Safari и привяжет его автоматически.</p></div></div>
+        <div class="mini-step"><span class="num">02</span><div><strong>Установите на экран «Домой»</strong><p>«Поделиться» → «На экран „Домой“». В установленном приложении есть свой сканер QR.</p></div></div>
+        <div class="mini-step"><span class="num">03</span><div><strong>Управляйте всем с телефона</strong><p>Desktop, AI Assistant, Files — в премиальном тёмном интерфейсе.</p></div></div>
+      </div>
+
+      <div class="pairing-result hidden" id="pairing-result">
+        <div class="qr-shell">
+          <div class="qr-frame">
+            <img id="qr-image" alt="QR-код для привязки iPhone" width="300" height="300">
+          </div>
+          <div class="qr-caption"><span class="dot dot-lime pulse"></span>Отсканируйте камерой iPhone</div>
+        </div>
+        <div class="pairing-info">
+          <div class="pairing-head">
+            <div><strong>Привязка готова</strong><span class="pairing-sub">QR-код для iPhone</span></div>
+            <div class="timer" id="pairing-timer" title="Осталось времени">10:00</div>
+          </div>
+          <ol class="steps">
+            <li>Откройте <strong>«Камеру»</strong> на iPhone и наведите на QR-код.</li>
+            <li>Нажмите на жёлтую ссылку — откроется <strong>Safari</strong> с приложением EXITY, привязка произойдёт сама.</li>
+            <li>В Safari: <strong>«Поделиться» → «На экран „Домой“»</strong>, чтобы установить приложение.</li>
+            <li>Если приложение уже установлено, откройте его и нажмите <strong>«Сканировать QR-код»</strong> — встроенная камера отсканирует этот же QR.</li>
+          </ol>
+          <div class="pairing-actions">
+            <button type="button" class="btn btn-ghost" id="copy-link-btn">Скопировать ссылку</button>
+            <span class="copy-hint" id="copy-hint"></span>
+          </div>
+          <div class="alert warn hidden" id="pairing-warning"></div>
+        <p class="fine-print">QR действует 10 минут. Для установки на экран «Домой» и работы встроенного сканера нужен HTTPS-адрес: публичный туннель Cloudflare (включён по умолчанию) или self-hosted relay с HTTPS. В локальной сети по HTTP приложение открывается только как вкладка Safari.</p>
+        </div>
+      </div>
+    </section>
+
+    <div class="side-column">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <div class="eyebrow"><span class="dot dot-cyan"></span>Безопасность</div>
+            <h2>Удалённый доступ</h2>
+          </div>
+          <button type="button" class="switch" id="remote-toggle" role="switch" aria-checked="true" aria-label="Удалённый доступ">
+            <span class="switch-knob"></span>
+          </button>
+        </div>
+        <p class="muted" id="remote-description">Ввод, экран, файлы и AI доступны только с привязанного iPhone. Выключите переключатель, чтобы мгновенно заблокировать удалённое управление — включить его с телефона нельзя.</p>
+        <div class="stat-row">
+          <div class="stat"><span class="stat-label">Телефоны в сети</span><span class="stat-value" id="phones-online">0</span></div>
+          <div class="stat"><span class="stat-label">Relay</span><span class="stat-value small" id="relay-url">—</span></div>
+        </div>
+        <div class="public-box">
+          <div class="public-head">
+            <span class="stat-label">Публичный адрес этого компьютера</span>
+            <span class="badge" id="tunnel-badge">—</span>
+          </div>
+          <div class="public-url" id="public-url">—</div>
+          <p class="public-hint" id="tunnel-hint">Проверяю публичный доступ…</p>
+        </div>
+        <div class="card-actions">
+          <button type="button" class="btn btn-ghost danger-ghost" id="revoke-button">Отозвать доступ всех iPhone</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <div class="eyebrow"><span class="dot dot-lime"></span>AI Assistant</div>
+            <h2>DeepSeek</h2>
+          </div>
+          <span class="badge" id="ai-badge">не настроен</span>
+        </div>
+        <form id="settings-form" autocomplete="off" novalidate>
+          <label class="field">
+            <span>API-ключ DeepSeek</span>
+            <input type="password" id="deepseek-key" name="deepseek-key" placeholder="sk-…" autocomplete="new-password" spellcheck="false">
+            <small>Ключ хранится только на этом компьютере в зашифрованном виде (Windows DPAPI) и никогда не передаётся на телефон или relay. Пустое поле — оставить текущий ключ.</small>
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>Модель</span>
+              <input type="text" id="deepseek-model" name="deepseek-model" placeholder="deepseek-chat" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>Рабочая папка AI</span>
+              <input type="text" id="workspace-dir" name="workspace-dir" placeholder="C:\Users\…\Documents\Exity AI Projects" spellcheck="false">
+            </label>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" id="save-settings-button">Сохранить настройки</button>
+            <span class="form-hint" id="settings-hint"></span>
+          </div>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <div class="eyebrow"><span class="dot dot-violet"></span>Прозрачность</div>
+            <h2>Журнал действий</h2>
+          </div>
+          <button type="button" class="btn btn-small btn-ghost" id="audit-refresh">Обновить</button>
+        </div>
+        <ul class="audit-list" id="audit-list">
+          <li class="audit-empty">Записей пока нет.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <span>EXITY REMOTE AI <span class="footer-dot">•</span> локальная панель агента</span>
+    <span>Доступна только на этом компьютере (127.0.0.1)</span>
+  </footer>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+  <script src="/assets/panel.js" defer></script>
+</body>
+</html>
