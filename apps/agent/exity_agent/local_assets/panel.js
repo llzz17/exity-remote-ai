@@ -5,7 +5,8 @@
   const $ = (id) => document.getElementById(id);
   let state = null;
   let formInitialized = false;
-  let pairing = null;
+let pairing = null;
+let publicUrlValue = "";
   let timerHandle = null;
   let toastTimer = null;
   let revokeArmedUntil = 0;
@@ -84,6 +85,7 @@
     const publicUrl = next.publicUrl || relay.publicUrl || "";
     $("public-url").textContent = shortUrl(publicUrl) || "—";
     $("public-url").title = publicUrl || "";
+    publicUrlValue = publicUrl || "";
     const tunnelBadge = $("tunnel-badge");
     if (tunnel.state === "running") {
       tunnelBadge.textContent = "туннель активен";
@@ -245,6 +247,28 @@
     }
   }
 
+  async function onCopyPublicUrl() {
+    if (!publicUrlValue) return;
+    const button = $("copy-public-url");
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(publicUrlValue);
+      ok = true;
+    } catch (err) {
+      const area = document.createElement("textarea");
+      area.value = publicUrlValue;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+      document.body.removeChild(area);
+    }
+    button.textContent = ok ? "Скопировано" : "Не удалось";
+    setTimeout(() => { button.textContent = "Скопировать"; }, 1600);
+  }
+
   async function onRemoteToggle() {
     if (!state) return;
     const button = $("remote-toggle");
@@ -366,6 +390,7 @@
   function bind() {
     $("pairing-button").addEventListener("click", onPreparePairing);
     $("copy-link-btn").addEventListener("click", onCopyLink);
+    $("copy-public-url").addEventListener("click", onCopyPublicUrl);
     $("remote-toggle").addEventListener("click", onRemoteToggle);
     $("revoke-button").addEventListener("click", onRevoke);
     $("settings-form").addEventListener("submit", onSaveSettings);

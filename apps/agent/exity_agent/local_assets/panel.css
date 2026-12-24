@@ -387,6 +387,9 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 .public-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .public-head .stat-label { margin-bottom: 0; }
 .public-url { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--text); margin-top: 6px; overflow-wrap: anywhere; }
+.public-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; }
+.public-row .public-url { margin-top: 0; flex: 1; min-width: 0; }
+.public-row .btn { flex: 0 0 auto; white-space: nowrap; }
 .public-hint { color: var(--muted); font-size: 12.2px; line-height: 1.45; margin: 6px 0 0; }
 
 .card-actions { display: flex; gap: 10px; flex-wrap: wrap; }
