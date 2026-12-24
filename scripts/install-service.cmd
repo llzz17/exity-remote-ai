@@ -1,6 +1,11 @@
 @echo off
 setlocal
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-service.ps1" %*
+rem Без аргументов (двойной клик) — установить службу и сразу запустить её.
+if "%~1"=="" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-service.ps1" -Start -PauseAtEnd
+) else (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-service.ps1" %*
+)
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
   echo.
