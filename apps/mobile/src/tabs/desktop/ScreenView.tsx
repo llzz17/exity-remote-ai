@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Loader2, MonitorOff, PauseCircle, WifiOff } from 'lucide-react';
+import { Loader2, MonitorOff, PauseCircle, WifiOff, ZoomIn, ZoomOut } from 'lucide-react';
 import { clamp } from '../../lib/format';
 import { streamStore } from '../../state/streamStore';
 
@@ -191,6 +191,7 @@ export const ScreenView = memo(function ScreenView({
   const dragPosRef = useRef<{ x: number; y: number } | null>(null);
   const dragRafRef = useRef<number | null>(null);
   const lastTapRef = useRef<{ t: number; x: number; y: number }>({ t: 0, x: 0, y: 0 });
+  const decodeUpdateRef = useRef(0);
 
   /* ---- live / staleness ---- */
   const liveSinceRef = useRef<number | null>(null);
@@ -255,6 +256,17 @@ export const ScreenView = memo(function ScreenView({
     },
     [applyView],
   );
+
+  /** 1× ↔ 2× around the viewport centre — the always-visible zoom chip. */
+  const toggleZoom = useCallback(() => {
+    const v = viewRef.current;
+    if (v.s > 1.05) {
+      applyView({ s: 1, tx: 0, ty: 0 });
+      return;
+    }
+    const size = vpRef.current;
+    zoomAt(size.w / 2, size.h / 2, 2);
+  }, [applyView, zoomAt]);
 
   const cancelDragFrame = useCallback(() => {
     if (dragRafRef.current !== null) {
@@ -590,9 +602,13 @@ export const ScreenView = memo(function ScreenView({
             style={{ left: base.x, top: base.y, width: base.w, height: base.h }}
             onLoad={() => {
               const f = frameRef.current;
-              if (f && typeof performance !== 'undefined') {
-                setDecodeMs(Math.max(0, Math.round(performance.now() - f.receivedAt)));
-              }
+              if (!f || typeof performance === 'undefined') return;
+              const nowMs = performance.now();
+              // Throttle the title update to ~1×/s: a state update on every frame
+              // would add a second React render per frame at 60 fps.
+              if (nowMs - decodeUpdateRef.current < 1000) return;
+              decodeUpdateRef.current = nowMs;
+              setDecodeMs(Math.max(0, Math.round(nowMs - f.receivedAt)));
             }}
           />
         ) : null}
@@ -621,15 +637,29 @@ export const ScreenView = memo(function ScreenView({
         </div>
       ) : null}
 
-      {zoomed ? (
+      {hasFrame ? (
         <button
           type="button"
-          className="screen-chip chip-zoom"
-          onClick={() => applyView({ s: 1, tx: 0, ty: 0 })}
+          className={`screen-chip chip-zoom ${zoomed ? 'is-zoomed' : ''}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            toggleZoom();
+          }}
           onPointerDown={(event) => event.stopPropagation()}
-          aria-label={`Сбросить масштаб (сейчас ${view.s.toFixed(1)}×)`}
+          onPointerUp={(event) => event.stopPropagation()}
+          onPointerCancel={(event) => event.stopPropagation()}
+          onDoubleClick={(event) => event.stopPropagation()}
+          aria-label={
+            zoomed ? `Сбросить масштаб (сейчас ${view.s.toFixed(1)}×)` : 'Увеличить изображение до 2×'
+          }
+          title={zoomed ? 'Сбросить масштаб до 1×' : 'Увеличить до 2× (щипок тоже работает)'}
         >
-          Сбросить масштаб · {view.s.toFixed(1)}×
+          {zoomed ? (
+            <ZoomOut size={15} strokeWidth={2.3} aria-hidden="true" />
+          ) : (
+            <ZoomIn size={15} strokeWidth={2.3} aria-hidden="true" />
+          )}
+          <span>{zoomed ? `Сбросить · ${view.s.toFixed(1)}×` : 'Увеличить'}</span>
         </button>
       ) : null}
 

@@ -2,6 +2,8 @@
 
 Спасибо за интерес к EXITY REMOTE AI. Проект состоит из Windows-агента (Python), relay (FastAPI + SQLite) и мобильного PWA (React + Vite). Ниже — как поднять окружение, прогнать тесты и оформить изменение.
 
+Установка для обычного пользователя (чистый Windows, ссылки на Python, Git Bash и Node.js) — в [README.md](README.md), раздел «Как запустить на Windows (пошагово)». Здесь — окружение разработчика.
+
 ## Требования
 
 - Windows 10/11 — для агента и скриптов (`scripts/*.ps1`); relay и PWA можно разрабатывать на Linux/macOS.
@@ -19,6 +21,8 @@
 
 # Локальная панель агента: http://127.0.0.1:8790/?token=… (открывает .\scripts\open-panel.cmd)
 ```
+
+Постоянная служба (автозапуск relay, агента и туннеля): `.\scripts\install-service.cmd` (установит и сразу запустит) или `.\scripts\install-service.ps1 -Start`; состояние — `.\scripts\install-service.ps1 -Status`.
 
 Ручной вариант: `.venv\Scripts\python.exe -m pip install -e "apps\relay[dev]" -e apps\agent`, затем `npm ci` в `apps/mobile`.
 

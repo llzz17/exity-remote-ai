@@ -114,7 +114,7 @@ git tag -a v1.0.0 -m "EXITY Remote AI 1.0.0"
 git push origin v1.0.0
 ```
 
-На GitHub: **Releases → Draft a new release** → выберите тег `v1.0.0` → заголовок «EXITY Remote AI 1.0.0» → опишите релиз (что вошло: Cloudflare Quick Tunnel без VPS, служба Windows, приватность, исправления; требования: Windows 10/11, Python 3.11+, Node.js 20+; известные ограничения — из README). GitHub автоматически приложит **Source code (zip / tar.gz)** — этого достаточно.
+На GitHub: **Releases → Draft a new release** → выберите тег `v1.0.0` → заголовок «EXITY Remote AI 1.0.0» → опишите релиз (что вошло: Cloudflare Quick Tunnel без VPS, служба Windows, приватность, исправления; требования: Windows 10/11 x64, Python 3.11+, Node.js 20+ LTS, Git for Windows рекомендуется; известные ограничения — из README). Дайте ссылку на раздел README **«Как запустить на Windows (пошагово)»** — там пошаговая установка и ссылки на Python, Git Bash и Node.js. GitHub автоматически приложит **Source code (zip / tar.gz)** — этого достаточно; напомните скачать ZIP и **полностью распаковать** его перед запуском `.cmd`.
 
 - **Не коммитьте** в репозиторий установочные `.exe`, `bin/cloudflared.exe`, архивы и сборки: бинарники — только вложением к Release. Когда появится готовый установщик (например, zip с `setup`-скриптами), приложите его к Release отдельно и укажите контрольную сумму (SHA-256) в описании.
 - Для следующей версии: `git tag v1.0.1`, `git push origin v1.0.1`, новый Release. Тег можно создать и через веб-интерфейс **Releases → Choose a tag → Create new tag**.
@@ -170,7 +170,7 @@ git rebase -r --root --exec "git commit --amend --no-edit --reset-author"
 - [ ] `git status` чистый или содержит только осознанные изменения; `.local-data/`, `.venv/`, `bin/`, `dist/`, `node_modules/`, `config.json`, `*.db`, `.env` игнорируются.
 - [ ] В `git ls-files` и истории нет ключей DeepSeek, токенов, `config.json`, `audit.jsonl`, `chat.json`, личных путей, старых IP и адресов вашего туннеля.
 - [ ] `docs/screenshots/`, `apps/mobile/package-lock.json`, `tests/` присутствуют в репозитории.
-- [ ] `README.md` открывается, картинки на месте, ссылки не ведут в никуда.
+- [ ] `README.md` открывается, картинки на месте, ссылки не ведут в никуда; раздел «Как запустить на Windows (пошагово)» соответствует скриптам (`setup.cmd` → `install-service.cmd` → `open-panel.cmd`).
 - [ ] CI зелёный: `mobile`, `relay`, `agent-unit`.
 - [ ] Включены Private vulnerability reporting, Dependabot, (если доступно) secret scanning + push protection.
 - [ ] Создан тег `v1.0.0` и Release с описанием и автоматическим Source code zip.

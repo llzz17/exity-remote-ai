@@ -6,7 +6,14 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Hand, MousePointer2, MoveVertical, ScrollText } from 'lucide-react';
+import { Hand, MousePointer2, MoveVertical, ScrollText, SlidersHorizontal, X } from 'lucide-react';
+import {
+  loadSensitivity,
+  saveSensitivity,
+  SENSITIVITY_DEFAULT,
+  SENSITIVITY_MAX,
+  SENSITIVITY_MIN,
+} from '../../lib/preferences';
 
 interface TouchpadProps {
   enabled: boolean;
@@ -26,7 +33,7 @@ interface PointerInfo {
   startT: number;
 }
 
-const SENSITIVITY = 1.6;
+const SENSITIVITY_STEP = 0.1;
 const TAP_MS = 300;
 const TAP_MOVE = 8;
 const LONG_MS = 450;
@@ -44,6 +51,10 @@ const WHEEL_FACTOR = 0.011;
 export const Touchpad = memo(function Touchpad({ enabled, aspect, sendInput }: TouchpadProps) {
   const padRef = useRef<HTMLDivElement | null>(null);
   const [visual, setVisual] = useState<PadVisual>('idle');
+  const [sensitivity, setSensitivity] = useState<number>(() => loadSensitivity());
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const sensRef = useRef(sensitivity);
+  sensRef.current = sensitivity;
 
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
@@ -85,6 +96,13 @@ export const Touchpad = memo(function Touchpad({ enabled, aspect, sendInput }: T
     rafRef.current = requestAnimationFrame(flush);
   }, [flush]);
 
+  /** Applies + persists the touchpad pointer gain (clamped to 0.4–3.0). */
+  const applySensitivity = useCallback((value: number) => {
+    const next = saveSensitivity(value);
+    sensRef.current = next;
+    setSensitivity(next);
+  }, []);
+
   const clearLongTimer = useCallback(() => {
     if (longTimerRef.current !== null) {
       window.clearTimeout(longTimerRef.current);
@@ -123,6 +141,7 @@ export const Touchpad = memo(function Touchpad({ enabled, aspect, sendInput }: T
     pendMoveRef.current = { dx: 0, dy: 0 };
     pendWheelRef.current = { dx: 0, dy: 0 };
     resetPad();
+    setSettingsOpen(false);
   }, [enabled, flush, resetPad]);
 
   /* ---- block iOS scrolling / page pinch-zoom / selection ---- */
@@ -130,6 +149,8 @@ export const Touchpad = memo(function Touchpad({ enabled, aspect, sendInput }: T
     const el = padRef.current;
     if (!el) return;
     const prevent = (event: Event) => {
+      // Let the sensitivity controls handle their own touch gestures (slider drag).
+      if (event.target instanceof Element && event.target.closest('.touchpad-controls')) return;
       if (event.cancelable) event.preventDefault();
     };
     el.addEventListener('touchmove', prevent, { passive: false });
@@ -142,9 +163,21 @@ export const Touchpad = memo(function Touchpad({ enabled, aspect, sendInput }: T
     };
   }, []);
 
+  /* ---- tapping anywhere outside the sensitivity panel closes it ---- */
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onDocumentPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest('.touchpad-controls')) return;
+      setSettingsOpen(false);
+    };
+    document.addEventListener('pointerdown', onDocumentPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onDocumentPointerDown, true);
+  }, [settingsOpen]);
+
   const accumulateMove = useCallback(
     (dxPx: number, dyPx: number) => {
-      const k = SENSITIVITY / Math.max(80, padWidthRef.current);
+      const k = sensRef.current / Math.max(80, padWidthRef.current);
       pendMoveRef.current.dx += dxPx * k;
       pendMoveRef.current.dy += dyPx * k * aspectRef.current;
       ensureRaf();
@@ -155,6 +188,8 @@ export const Touchpad = memo(function Touchpad({ enabled, aspect, sendInput }: T
   const onPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
       if (!enabledRef.current) return;
+      // Controls layered over the pad (sensitivity button / panel) never move the cursor.
+      if (event.target instanceof Element && event.target.closest('.touchpad-controls, .touchpad-sens-btn')) return;
       event.preventDefault();
       const el = event.currentTarget;
       try {
@@ -370,12 +405,85 @@ export const Touchpad = memo(function Touchpad({ enabled, aspect, sendInput }: T
           {label}
           {visual === 'drag' ? <span className="touchpad-rec">ЛКМ удерживается</span> : null}
         </div>
-        <div className="touchpad-hint">
-          <ScrollText size={13} strokeWidth={2.1} aria-hidden="true" />
-          2 пальца — прокрутка
+        <div className="touchpad-head-right">
+          <div className="touchpad-hint">
+            <ScrollText size={13} strokeWidth={2.1} aria-hidden="true" />
+            2 пальца — прокрутка
+          </div>
+          <button
+            type="button"
+            className={`touchpad-sens-btn ${settingsOpen ? 'is-active' : ''}`}
+            aria-label={`Настройка чувствительности тачпада (сейчас ${sensitivity.toFixed(1)}×)`}
+            aria-haspopup="dialog"
+            aria-expanded={settingsOpen}
+            title="Чувствительность тачпада"
+            onPointerDown={(event) => event.stopPropagation()}
+            onPointerUp={(event) => event.stopPropagation()}
+            onPointerCancel={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation();
+              setSettingsOpen((open) => !open);
+            }}
+          >
+            <SlidersHorizontal size={14} strokeWidth={2.2} aria-hidden="true" />
+            <span>{sensitivity.toFixed(1)}×</span>
+          </button>
         </div>
       </div>
       <div className="touchpad-grid" aria-hidden="true" />
+      {settingsOpen ? (
+        <div
+          className="touchpad-controls"
+          role="dialog"
+          aria-label="Чувствительность тачпада"
+          onPointerDown={(event) => event.stopPropagation()}
+          onPointerMove={(event) => event.stopPropagation()}
+          onPointerUp={(event) => event.stopPropagation()}
+          onPointerCancel={(event) => event.stopPropagation()}
+          onClick={(event) => event.stopPropagation()}
+          onContextMenu={(event) => event.preventDefault()}
+        >
+          <div className="touchpad-sens-head">
+            <span className="touchpad-sens-title">
+              <SlidersHorizontal size={14} strokeWidth={2.2} aria-hidden="true" />
+              Чувствительность
+            </span>
+            <span className="touchpad-sens-readout" aria-live="polite">
+              {sensitivity.toFixed(1)}×
+            </span>
+            <button
+              type="button"
+              className="touchpad-sens-close"
+              aria-label="Закрыть настройки чувствительности"
+              onClick={() => setSettingsOpen(false)}
+            >
+              <X size={16} strokeWidth={2.4} aria-hidden="true" />
+            </button>
+          </div>
+          <input
+            className="touchpad-sens-slider"
+            type="range"
+            min={SENSITIVITY_MIN}
+            max={SENSITIVITY_MAX}
+            step={SENSITIVITY_STEP}
+            value={sensitivity}
+            aria-label="Чувствительность тачпада"
+            aria-valuetext={`${sensitivity.toFixed(1)}×`}
+            onChange={(event) => applySensitivity(Number(event.currentTarget.value))}
+          />
+          <div className="touchpad-sens-foot">
+            <span className="touchpad-sens-scale">медленнее · быстрее</span>
+            <button
+              type="button"
+              className="touchpad-sens-reset"
+              aria-label={`Сбросить чувствительность к ${SENSITIVITY_DEFAULT.toFixed(1)}×`}
+              onClick={() => applySensitivity(SENSITIVITY_DEFAULT)}
+            >
+              Сбросить · {SENSITIVITY_DEFAULT.toFixed(1)}×
+            </button>
+          </div>
+        </div>
+      ) : null}
       {!enabled ? (
         <div className="touchpad-off">Управление недоступно</div>
       ) : (

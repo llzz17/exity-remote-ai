@@ -24,7 +24,7 @@ from PIL import Image
 MIN_WIDTH, MAX_WIDTH = 320, 1920
 MIN_HEIGHT, MAX_HEIGHT = 240, 1200
 MIN_QUALITY, MAX_QUALITY = 30, 85
-MIN_FPS, MAX_FPS = 1.0, 30.0
+MIN_FPS, MAX_FPS = 1.0, 60.0
 
 DEFAULT_WIDTH, DEFAULT_HEIGHT = 960, 540
 DEFAULT_QUALITY = 58
@@ -32,6 +32,13 @@ DEFAULT_FPS = 14.0
 _DXGI_TARGET_FPS = 60
 
 _ERROR_PAUSE_SEC = 0.2
+# Сколько подряд ошибок кадра терпим, прежде чем уйти в резервный захват (mss).
+_MAX_FRAME_ERRORS_IN_ROW = 5
+# Сколько ждём первый кадр DXGI, прежде чем считать бэкенд недоступным.
+_DXGI_FIRST_FRAME_TIMEOUT_SEC = 1.5
+# Допуск при пропуске кадров для целевого FPS ниже 60: кадр считается
+# «созревшим», если до планового момента осталось не больше этого запаса.
+_DXGI_PACE_TOLERANCE_SEC = 0.004
 _THREAD_NAME = "exity-capture"
 
 try:  # Pillow >= 9.1
@@ -164,6 +171,27 @@ def cursor_normalized(cursor_px: tuple[int, int] | None, screen_w: int, screen_h
     return round(x, 4), round(y, 4)
 
 
+def _release_dxgi_camera(camera: object | None) -> None:
+    """Отпустить DXCamera: stop() + release(), чтобы следующая попытка dxcam.create()
+    получила свежий экземпляр, а не старый из WeakValueDictionary
+    («DXCamera instance already exists ... returning existing instance»)."""
+    if camera is None:
+        return
+    release = getattr(camera, "release", None)
+    try:
+        if callable(release):
+            release()
+        else:  # старый dxcam: только stop()
+            camera.stop()  # type: ignore[attr-defined]
+        return
+    except Exception:
+        pass
+    try:
+        camera.stop()  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
 class ScreenCapture:
     """Захват основного экрана: разовый снимок и фоновый поток JPEG-кадров."""
 
@@ -175,6 +203,10 @@ class ScreenCapture:
         self._on_frame = on_frame
         self._on_error = on_error
         self._lock = threading.Lock()
+        # Сериализует жизненный цикл start/stop: без него start() во время
+        # stop() видел ещё живой (останавливающийся) поток и молча ничего не
+        # запускал, оставляя «залипшее» состояние без кадров.
+        self._lifecycle_lock = threading.Lock()
         self._settings: StreamSettings = clamp_settings(StreamSettings())
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -198,16 +230,19 @@ class ScreenCapture:
     def start(self, settings: StreamSettings) -> None:
         """Запустить поток (идемпотентно). Если поток уже работает — только обновить настройки."""
         clamped = clamp_settings(settings)
-        with self._lock:
-            self._settings = clamped
-            if self._thread is not None and self._thread.is_alive():
-                return
-            stop_event = threading.Event()
-            self._stop_event = stop_event
-            self._seq = 0
-            thread = threading.Thread(target=self._run, name=_THREAD_NAME, args=(stop_event,), daemon=True)
-            self._thread = thread
-        thread.start()
+        with self._lifecycle_lock:
+            with self._lock:
+                self._settings = clamped
+                if self._thread is not None and self._thread.is_alive():
+                    return
+                stop_event = threading.Event()
+                self._stop_event = stop_event
+                self._seq = 0
+                thread = threading.Thread(target=self._run, name=_THREAD_NAME, args=(stop_event,), daemon=True)
+                self._thread = thread
+            # start() внутри lifecycle-lock: иначе stop() мог увидеть ещё не
+            # запущенный поток и упасть на join()/оставить его незапущенным.
+            thread.start()
 
     def update_settings(self, settings: StreamSettings) -> None:
         """Применить новые настройки на следующей итерации рабочего потока."""
@@ -228,17 +263,23 @@ class ScreenCapture:
 
     def stop(self, timeout: float = 3.0) -> None:
         """Остановить поток и дождаться завершения рабочего потока."""
-        with self._lock:
-            thread = self._thread
-            self._stop_event.set()
-        if thread is not None and thread is not threading.current_thread():
-            try:
-                thread.join(max(0.0, float(timeout)))
-            except (TypeError, ValueError):
-                thread.join(3.0)
-        with self._lock:
-            if self._thread is thread and (thread is None or not thread.is_alive()):
-                self._thread = None
+        with self._lifecycle_lock:
+            with self._lock:
+                thread = self._thread
+                self._stop_event.set()
+            if thread is not None and thread is not threading.current_thread():
+                try:
+                    thread.join(max(0.0, float(timeout)))
+                except (TypeError, ValueError):
+                    thread.join(3.0)
+            with self._lock:
+                if self._thread is thread:
+                    # Если поток не успел завершиться за timeout (завис в драйвере),
+                    # всё равно отвязываем его: иначе следующий start() увидит
+                    # «живой» поток и ничего не запустит — поток экрана залипнет
+                    # без кадров навсегда. Старый поток получит stop_event и
+                    # выйдет, как только сможет.
+                    self._thread = None
 
     @property
     def is_running(self) -> bool:
@@ -286,9 +327,10 @@ class ScreenCapture:
                     pass
 
     def _run_dxgi(self, stop_event: threading.Event) -> bool:
-        """Захват через DXGI Desktop Duplication + OpenCV: 60 fps захвата, ~5 мс на кадр.
+        """Захват через DXGI Desktop Duplication + OpenCV: до 60 fps, ~5–10 мс на кадр.
 
-        Возвращает False, если бэкенд недоступен (тогда вызывающий перейдёт на mss).
+        Возвращает False, если бэкенд недоступен, перестал отдавать кадры или
+        подряд набралось несколько ошибок кадра (тогда вызывающий перейдёт на mss).
         """
         if sys.platform != "win32":
             return False
@@ -306,34 +348,62 @@ class ScreenCapture:
             # возвращает последний кадр за ~1 мс (в non-video режиме вызов заметно медленнее).
             camera.start(target_fps=_DXGI_TARGET_FPS, video_mode=True)
         except Exception:
-            try:
-                if camera is not None:
-                    camera.stop()
-            except Exception:
-                pass
+            _release_dxgi_camera(camera)
             return False
 
         frame_times: deque[float] = deque(maxlen=32)
-        last_frame = None
         screen_w = 0
         screen_h = 0
+        errors_in_row = 0
         try:
-            first_deadline = time.perf_counter() + 1.5
-            while not stop_event.is_set() and last_frame is None and time.perf_counter() < first_deadline:
-                last_frame = camera.get_latest_frame()
-                if last_frame is None:
+            # --- первый кадр ---
+            first_deadline = time.perf_counter() + _DXGI_FIRST_FRAME_TIMEOUT_SEC
+            first_frame = None
+            while not stop_event.is_set() and first_frame is None and time.perf_counter() < first_deadline:
+                first_frame = camera.get_latest_frame()
+                if first_frame is None:
                     stop_event.wait(0.004)
-            if last_frame is None:
+            if first_frame is None:
                 return False
+            del first_frame
 
+            # Целевой FPS ниже 60 реализуем пропуском кадров dxcam (захват идёт
+            # на 60 Гц), а не сном: сон на Windows просыпается с разбросом в
+            # несколько мс и занижал реальную частоту (30 → ~24 fps).
+            next_emit = 0.0
             while not stop_event.is_set():
-                loop_start = time.perf_counter()
                 settings = self._snapshot()
+                interval = 1.0 / max(MIN_FPS, float(settings.max_fps))
+                # Блокирующий get_latest_frame() сам задаёт ритм частоты dxcam.
+                # Сон перед ним «съедал» фазу и ронял 60 fps до ~25 fps.
                 try:
+                    # copy=False: срез буфера dxcam; используем его только до
+                    # следующего get_latest_frame (resize/imencode копируют сами).
+                    raw = camera.get_latest_frame(copy=False)
+                except TypeError:  # старый dxcam без copy=
                     raw = camera.get_latest_frame()
-                    if raw is not None:
-                        last_frame = raw
-                    raw = last_frame
+                if stop_event.is_set():
+                    break
+                if raw is None:
+                    # Буфер обнулён: поток dxcam умер/остановлен.
+                    errors_in_row += 1
+                    if errors_in_row >= 2:
+                        self._report_error("DXGI-захват перестал отдавать кадры — перехожу на резервный режим")
+                        return False
+                    stop_event.wait(_ERROR_PAUSE_SEC)
+                    next_emit = 0.0
+                    continue
+                frame_started = time.perf_counter()
+                # Пропуск кадров под целевой FPS (накопитель по плановым меткам,
+                # чтобы средняя частота совпадала с запрошенной).
+                if next_emit > 0.0 and frame_started + _DXGI_PACE_TOLERANCE_SEC < next_emit:
+                    continue
+                if next_emit <= 0.0 or frame_started - next_emit > interval:
+                    next_emit = frame_started + interval
+                else:
+                    next_emit += interval
+
+                try:
                     if screen_w <= 0 or screen_h <= 0:
                         screen_h, screen_w = int(raw.shape[0]), int(raw.shape[1])
                     target_w, target_h = fit_size(screen_w, screen_h, settings.max_width, settings.max_height)
@@ -370,20 +440,17 @@ class ScreenCapture:
                     if callback is not None:
                         callback(header, jpeg)
                 except Exception as exc:  # ошибка кадра/колбэка — не роняем поток
+                    errors_in_row += 1
                     self._report_error(f"Ошибка захвата экрана: {exc}")
+                    if errors_in_row >= _MAX_FRAME_ERRORS_IN_ROW:
+                        return False
                     stop_event.wait(_ERROR_PAUSE_SEC)
+                    next_emit = 0.0
                     continue
-
-                interval = 1.0 / settings.max_fps
-                remaining = interval - (time.perf_counter() - loop_start)
-                if remaining > 0:
-                    stop_event.wait(remaining)
+                errors_in_row = 0
             return True
         finally:
-            try:
-                camera.stop()
-            except Exception:
-                pass
+            _release_dxgi_camera(camera)
             del camera
 
     def _run_mss(self, stop_event: threading.Event) -> None:

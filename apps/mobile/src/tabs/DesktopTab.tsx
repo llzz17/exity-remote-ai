@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Eye, Gauge, Hand, MousePointer2 } from 'lucide-react';
-import { aspectOf, clamp } from '../lib/format';
+import { aspectOf } from '../lib/format';
+import {
+  createStreamWatchdog,
+  STREAM_FEEDBACK_MS,
+  streamProfile,
+  streamWatchdogTick,
+  type StreamWatchdog,
+} from '../lib/streamConfig';
 import { newRequestId } from '../lib/utils';
 import { useExity } from '../state/ExityProvider';
 import { streamStore } from '../state/streamStore';
@@ -18,9 +25,8 @@ const MODES: { key: DesktopMode; label: string; icon: typeof MousePointer2 }[] =
   { key: 'view', label: 'Просмотр', icon: Eye },
 ];
 
-const QUALITY = 58;
-const TARGET_FPS = 30;
 const MODE_STORAGE_KEY = 'exity.desktop.mode';
+const WATCHDOG_TICK_MS = 1000;
 
 function loadMode(): DesktopMode {
   try {
@@ -30,13 +36,6 @@ function loadMode(): DesktopMode {
     /* ignore */
   }
   return 'touchpad';
-}
-
-function streamDimensions(): { maxWidth: number; maxHeight: number } {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const maxWidth = clamp(Math.round(window.innerWidth * dpr * 1.2), 640, 1280);
-  const maxHeight = 900;
-  return { maxWidth, maxHeight };
 }
 
 /**
@@ -67,6 +66,28 @@ export function DesktopTab({ active }: DesktopTabProps) {
     let cancelled = false;
     let streamOn = false;
     let feedbackTimer: number | null = null;
+    let watchdogTimer: number | null = null;
+    let watchdog: StreamWatchdog | null = null;
+    // The quick tunnel has a tight bandwidth budget (~1.3 MB/s); LAN is fast.
+    // Pick the profile once per stream start from the page origin.
+    const profile = streamProfile(
+      window.location.hostname,
+      window.innerWidth,
+      window.devicePixelRatio || 1,
+    );
+
+    /** Sends `stream_start` with the current best settings (also used to recover a stalled stream). */
+    const requestStream = () => {
+      if (cancelled || !streamOn) return;
+      send({
+        t: 'stream_start',
+        requestId: newRequestId('stream'),
+        maxWidth: profile.maxWidth,
+        maxHeight: profile.maxHeight,
+        quality: profile.quality,
+        maxFps: profile.maxFps,
+      });
+    };
 
     const stopFeedback = () => {
       if (feedbackTimer !== null) {
@@ -75,18 +96,18 @@ export function DesktopTab({ active }: DesktopTabProps) {
       }
     };
 
+    const stopWatchdog = () => {
+      if (watchdogTimer !== null) {
+        window.clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
+      watchdog = null;
+    };
+
     const start = () => {
       if (streamOn || cancelled) return;
       streamOn = true;
-      const { maxWidth, maxHeight } = streamDimensions();
-      send({
-        t: 'stream_start',
-        requestId: newRequestId('stream'),
-        maxWidth,
-        maxHeight,
-        quality: QUALITY,
-        maxFps: TARGET_FPS,
-      });
+      requestStream();
       stopFeedback();
       feedbackTimer = window.setInterval(() => {
         if (!streamOn || document.hidden) return;
@@ -94,16 +115,33 @@ export function DesktopTab({ active }: DesktopTabProps) {
         send({
           t: 'stream_feedback',
           recvFps: streamStore.recvFps(),
-          targetFps: TARGET_FPS,
+          targetFps: profile.maxFps,
           ...(rttMs !== null ? { rttMs } : {}),
         });
-      }, 1000);
+      }, STREAM_FEEDBACK_MS);
+
+      /*
+       * Stall watchdog: the agent normally adapts on its own, but a lost frame
+       * stream (a start message that was dropped, a capture that never resumed
+       * after a reconnect) can leave the screen frozen forever. When no new
+       * frame has arrived for ~4.5 s, re-send `stream_start` with the same
+       * parameters — at most once per 4 s while the stall persists.
+       */
+      stopWatchdog();
+      watchdog = createStreamWatchdog(streamStore.frameCount, performance.now());
+      watchdogTimer = window.setInterval(() => {
+        if (!streamOn || cancelled || document.hidden || !watchdog) return;
+        if (streamWatchdogTick(watchdog, streamStore.frameCount, performance.now())) {
+          requestStream();
+        }
+      }, WATCHDOG_TICK_MS);
     };
 
     const stop = () => {
       if (!streamOn) return;
       streamOn = false;
       stopFeedback();
+      stopWatchdog();
       send({ t: 'stream_stop' });
     };
 
@@ -221,7 +259,7 @@ export function DesktopTab({ active }: DesktopTabProps) {
         {mode === 'view' && !keyboardOpen ? (
           <div className="desktop-tip">
             <Eye size={14} strokeWidth={2.2} aria-hidden="true" />
-            Режим просмотра: ввод не отправляется. Щипок — масштаб, двойное касание — 1× ↔ 2×.
+            Режим просмотра: ввод не отправляется. Щипок — масштаб, двойное касание или кнопка в углу экрана — 1× ↔ 2×.
           </div>
         ) : null}
       </div>

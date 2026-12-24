@@ -10,10 +10,12 @@ Queueing policy
   in the queue. If the queue stays full for ``JSON_ENQUEUE_TIMEOUT_SECONDS``
   the peer is too slow to keep up and is evicted instead of letting memory
   grow without bound or silently losing control messages.
-* **Binary frames** (agent -> mobile only) are enqueued with ``put_nowait``
-  and dropped when the queue is full, matching protocol §2 ("при переполнении
-  очереди кадр отбрасывается"): latency beats completeness for video frames
-  and the reader is never blocked.
+* **Binary frames** (agent -> mobile only) are enqueued with ``put_nowait``.
+  When the queue is full the **oldest** binary frame is evicted to make room
+  for the newest one (matching protocol §2 "при переполнении очереди кадр
+  отбрасывается"): latency beats completeness for video frames, the freshest
+  frame always gets through, and the reader is never blocked. Text frames are
+  never evicted by this policy.
 
 The hub never looks at E2E keys; it only validates envelope shapes and forwards
 ciphertext.
@@ -272,15 +274,35 @@ class Hub:
             return False
 
     def enqueue_frame(self, conn: Connection, data: bytes) -> bool:
-        """Queue a binary frame; drop it when the queue is full."""
+        """Queue a binary frame, evicting the oldest binary frame if the queue is full.
+
+        Keeping the newest frame instead of dropping it matters for live video:
+        a stalled receiver otherwise stays behind an old queue and sees a frozen
+        picture even though fresh frames are being produced.
+        """
         if conn.removed:
             return False
+        item = OutboundFrame("bytes", data)
         try:
-            conn.queue.put_nowait(OutboundFrame("bytes", data))
+            conn.queue.put_nowait(item)
             return True
         except asyncio.QueueFull:
             conn.dropped_frames += 1
-            return False
+            # asyncio.Queue is FIFO and its underlying deque is only touched
+            # from the event-loop thread; drop the oldest binary entry.
+            queue = conn.queue
+            for index, queued in enumerate(queue._queue):  # type: ignore[attr-defined]
+                if queued.kind == "bytes":
+                    del queue._queue[index]  # type: ignore[attr-defined]
+                    break
+            else:
+                # The queue is full of text frames only — never drop those.
+                return False
+            try:
+                queue.put_nowait(item)
+            except asyncio.QueueFull:
+                return False
+            return True
 
     # -------------------------------------------------------------- broadcasting
 

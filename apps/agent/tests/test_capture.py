@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sys
 import threading
 import time
 from typing import Callable
@@ -67,6 +68,21 @@ def test_clamp_settings_handles_garbage() -> None:
     )
     clamped = clamp_settings(weird)
     assert (clamped.max_width, clamped.max_height, clamped.quality, clamped.max_fps) == (960, 540, 58, 14.0)
+
+
+def test_stream_limits_allow_60_fps_and_high_quality() -> None:
+    assert MAX_FPS == 60.0 and MIN_FPS == 1.0
+    assert (MIN_QUALITY, MAX_QUALITY) == (30, 85)
+    # запрос нового мобильного клиента проходит как есть
+    accepted = clamp_settings(StreamSettings(max_width=1600, max_height=1000, quality=78, max_fps=60))
+    assert accepted == StreamSettings(1600, 1000, 78, 60.0)
+    # верхние границы: 60 fps и качество 85
+    clamped = clamp_settings(StreamSettings(max_width=1600, max_height=1000, quality=120, max_fps=100))
+    assert (clamped.max_width, clamped.max_height, clamped.quality, clamped.max_fps) == (1600, 1000, 85, 60.0)
+    # старый клиент с 30 fps не поднимается до 60 — сохраняет свой лимит
+    assert clamp_settings(StreamSettings(max_fps=30)).max_fps == 30.0
+    # минимум 1 fps
+    assert clamp_settings(StreamSettings(max_fps=0)).max_fps == 1.0
 
 
 @pytest.mark.parametrize(
@@ -299,3 +315,77 @@ def test_stop_without_start_is_safe() -> None:
     capture.update_settings(StreamSettings(max_width=640, max_height=360, quality=50, max_fps=10))
     capture.set_quality(70)
     assert capture.is_running is False
+
+
+# ---------------------------------------------------------------------------
+# Жизненный цикл DXGI-воркера и реальная частота (десктоп Windows)
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(sys.platform != "win32", reason="реальный захват экрана только на Windows")
+def test_worker_restart_cycle_returns_frames() -> None:
+    """start → кадры → stop → start → кадры (как при переключении вкладок)."""
+    frames: list[dict] = []
+    errors: list[str] = []
+    capture = ScreenCapture(on_frame=lambda header, jpeg: frames.append(header), on_error=errors.append)
+    cycle_seqs: list[list[int]] = []
+    try:
+        for cycle in range(2):
+            before = len(frames)
+            capture.start(StreamSettings(max_width=640, max_height=360, quality=55, max_fps=60))
+            assert wait_until(lambda: len(frames) >= before + 8, 6.0), (
+                f"цикл {cycle}: кадры не пошли после start(); ошибки: {errors}"
+            )
+            assert capture.is_running
+            capture.stop(3.0)
+            assert capture.is_running is False
+            stopped_at = len(frames)
+            cycle_seqs.append([header["seq"] for header in frames[before:stopped_at]])
+            time.sleep(0.2)
+            assert len(frames) <= stopped_at + 1, "после stop() новые кадры не должны приходить"
+    finally:
+        capture.stop(3.0)
+    assert errors == [], f"ошибки захвата: {errors}"
+    for seqs in cycle_seqs:
+        assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+    # каждый перезапуск начинал нумерацию заново (seq=1) — поток реально пересоздан
+    assert all(seqs and seqs[0] == 1 for seqs in cycle_seqs)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="реальный захват экрана только на Windows")
+def test_worker_reaches_high_fps_at_60_target() -> None:
+    """При цели 60 fps захват реально держит высокую частоту (не 30 и не 5)."""
+    target_rate = 40.0
+    best = 0.0
+    for _attempt in range(3):
+        stamps: list[float] = []
+        errors: list[str] = []
+        capture = ScreenCapture(on_frame=lambda header, jpeg: stamps.append(time.perf_counter()), on_error=errors.append)
+        capture.start(StreamSettings(max_width=936, max_height=526, quality=58, max_fps=60))
+        try:
+            assert wait_until(lambda: len(stamps) >= 10, 6.0), f"кадры не пошли; ошибки: {errors}"
+            time.sleep(1.2)
+        finally:
+            capture.stop(3.0)
+        window = stamps[10:]  # отбрасываем прогрев
+        if len(window) >= 20:
+            span = window[-1] - window[0]
+            if span > 0:
+                best = max(best, (len(window) - 1) / span)
+        if best >= target_rate:
+            break
+    assert best >= target_rate, f"реальная частота захвата {best:.1f} fps при цели 60 (ждём >= {target_rate})"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="реальный захват экрана только на Windows")
+def test_stop_during_streaming_is_prompt() -> None:
+    frames: list[dict] = []
+    capture = ScreenCapture(on_frame=lambda header, jpeg: frames.append(header))
+    capture.start(StreamSettings(max_width=1280, max_height=720, quality=70, max_fps=60))
+    try:
+        assert wait_until(lambda: len(frames) >= 5, 6.0)
+        started = time.perf_counter()
+        capture.stop(3.0)
+        elapsed = time.perf_counter() - started
+    finally:
+        capture.stop(3.0)
+    assert capture.is_running is False
+    assert elapsed < 2.0, f"stop() занял {elapsed:.2f} с"

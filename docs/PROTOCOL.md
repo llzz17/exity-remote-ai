@@ -87,7 +87,7 @@ Relay не знает E2E-ключей и не может расшифроват
 |---|---|---|
 | mobile → agent | `client_hello` | `{t, protocol:1, client?:string}` |
 | agent → mobile | `hello` | `{t:"hello", protocol:1, deviceId, deviceName, version, os, screen:{width,height}, remoteEnabled:boolean, ai:{configured:boolean, model:string, workspace:string}, stream:{active:boolean}}` |
-| agent → mobile | `status` | `{t:"status", remoteEnabled, screen:{width,height}, ai:{configured, model, busy}, stream:{active:boolean, fps?:number, width?:number, height?:number, quality?:number}}` |
+| agent → mobile | `status` | `{t:"status", remoteEnabled, screen:{width,height}, ai:{configured, model, busy}, stream:{active:boolean, fps?:number, requestedFps?:number, width?:number, height?:number, quality?:number}}` |
 | mobile → agent | `ping` | `{t:"ping", ts}` |
 | agent → mobile | `pong` | `{t:"pong", ts, serverTs}` |
 | agent → mobile | `error` | `{t:"error", requestId?, code, message}` |
@@ -98,9 +98,16 @@ Relay не знает E2E-ключей и не может расшифроват
 
 mobile → agent:
 
-- `stream_start`: `{t, requestId?, maxWidth:number, maxHeight:number, quality?:number, maxFps?:number}`. Агент ограничивает: ширина 320–1920, высота 240–1200, quality 30–85 (по умолчанию 58), maxFps 1–30 (по умолчанию 14).
+- `stream_start`: `{t, requestId?, maxWidth:number, maxHeight:number, quality?:number, maxFps?:number}`. Агент ограничивает: ширина 320–1920, высота 240–1200, quality 40–85 (по умолчанию 58; JPEG-энкодер принимает 30–85), maxFps 1–60 (по умолчанию 14). Мобильный клиент запрашивает поток примерно до 1400×790 (maxWidth до 1600, maxHeight 1000) с качеством ~74–76 и целевым FPS до 60 (в локальной сети; через Quick Tunnel FPS адаптивный).
 - `stream_stop`: `{t}`.
 - `stream_feedback`: `{t, recvFps:number, rttMs?:number, targetFps?:number}` примерно раз в секунду.
+
+Адаптация потока по `stream_feedback`:
+
+- **FPS:** эффективный целевой FPS снижается по лестнице 60 → 50 → 40 → 30 → 24 → 15 (не выше запрошенного `maxFps`). В `status.stream` поле `fps` — эффективный целевой FPS, `requestedFps` — запрошенный клиентом, `width`/`height` — запрошенные размеры, `quality` — эффективное качество.
+- **Качество JPEG:** база — запрошенное качество (до 85), шаг вниз 5, шаг вверх 3, нижний пол 40.
+- **Когда меняется:** снижение — после 2 подряд «плохих» отзывов (`recvFps < 0.55 × эффективный FPS` или `rttMs > 300`), повышение — после 4 подряд «хороших» (`recvFps ≥ 0.8 × эффективный FPS` и `rttMs < 160`), не чаще раза в ~2.5–3 с.
+- **Watchdog:** если поток активен, но кадров нет дольше 3 с, агент перезапускает захват (не чаще раза в 3 с). Если кадры не приходят на телефон, мобильный клиент сам повторяет `stream_start` (примерно через 4.5 с без кадров, не чаще раза в 4 с).
 
 agent → mobile (бинарные кадры, plaintext header):
 

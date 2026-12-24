@@ -226,7 +226,8 @@
   top: 10px;
   right: 10px;
   min-height: 44px;
-  padding: 0 14px;
+  padding: 0 13px;
+  gap: 5px;
   pointer-events: auto;
   cursor: pointer;
   font-family: var(--font-ui);
@@ -236,7 +237,21 @@
   border-color: var(--lime-line);
   background: rgba(12, 17, 8, 0.84);
   box-shadow: 0 6px 20px -6px rgba(200, 255, 61, 0.4);
-  transition: transform 0.12s ease;
+  touch-action: manipulation;
+  transition:
+    transform 0.12s ease,
+    background 0.18s ease,
+    border-color 0.18s ease;
+}
+
+.chip-zoom svg {
+  flex: none;
+  color: var(--lime);
+}
+
+.chip-zoom.is-zoomed {
+  background: rgba(200, 255, 61, 0.14);
+  border-color: rgba(200, 255, 61, 0.55);
 }
 
 .chip-zoom:active {
@@ -332,7 +347,8 @@
 .touchpad {
   position: relative;
   flex: none;
-  height: clamp(168px, 29%, 250px);
+  /* Smaller than before so the live screen gets more vertical space. */
+  height: clamp(140px, 23%, 210px);
   border-radius: 24px;
   background:
     radial-gradient(120% 140% at 50% 0%, rgba(200, 255, 61, 0.075), transparent 56%),
@@ -390,8 +406,15 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding: 11px 13px 0;
+}
+
+.touchpad-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
 }
 
 .touchpad-label {
@@ -448,6 +471,205 @@
 .touchpad-hint svg {
   color: var(--cyan);
   opacity: 0.8;
+}
+
+@media (max-width: 374px) {
+  .touchpad-hint {
+    display: none;
+  }
+}
+
+.touchpad-sens-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 0 9px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  touch-action: manipulation;
+  transition:
+    background 0.18s ease,
+    border-color 0.18s ease,
+    color 0.18s ease,
+    transform 0.12s ease;
+}
+
+.touchpad-sens-btn svg {
+  color: var(--lime);
+}
+
+.touchpad-sens-btn:active {
+  transform: scale(0.96);
+}
+
+.touchpad-sens-btn.is-active {
+  background: rgba(200, 255, 61, 0.12);
+  border-color: var(--lime-line);
+  color: var(--lime);
+}
+
+/* Sensitivity panel: overlays the touchpad as a compact sheet. */
+.touchpad-controls {
+  position: absolute;
+  inset: 6px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 8px 11px 9px;
+  border-radius: 18px;
+  background: rgba(8, 10, 12, 0.95);
+  border: 1px solid var(--lime-line);
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  touch-action: none;
+  animation: ex-fade 0.16s ease;
+}
+
+.touchpad-sens-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+}
+
+.touchpad-sens-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.touchpad-sens-title svg {
+  color: var(--lime);
+}
+
+.touchpad-sens-readout {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--lime);
+  font-variant-numeric: tabular-nums;
+}
+
+.touchpad-sens-close {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  margin-right: -4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--muted);
+  touch-action: manipulation;
+}
+
+.touchpad-sens-close:active {
+  transform: scale(0.94);
+  color: var(--text);
+}
+
+.touchpad-sens-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  background: transparent;
+  touch-action: none;
+  cursor: pointer;
+}
+
+.touchpad-sens-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(95, 227, 255, 0.55), rgba(200, 255, 61, 0.85));
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.touchpad-sens-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  margin-top: -9px;
+  border-radius: 50%;
+  background: #e9ffb0;
+  border: 2px solid #0b1004;
+  box-shadow: 0 0 12px rgba(200, 255, 61, 0.7);
+}
+
+.touchpad-sens-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(200, 255, 61, 0.7);
+}
+
+.touchpad-sens-slider::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #e9ffb0;
+  border: 2px solid #0b1004;
+}
+
+.touchpad-sens-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+}
+
+.touchpad-sens-scale {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted-2);
+  white-space: nowrap;
+}
+
+.touchpad-sens-reset {
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition:
+    transform 0.12s ease,
+    background 0.18s ease,
+    border-color 0.18s ease;
+}
+
+.touchpad-sens-reset:active {
+  transform: scale(0.96);
+  background: rgba(200, 255, 61, 0.12);
+  border-color: var(--lime-line);
 }
 
 .touchpad-grid {

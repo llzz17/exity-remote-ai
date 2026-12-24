@@ -201,16 +201,18 @@ def test_binary_rules_agent_to_mobile_only():
 # --------------------------------------------------------------- queue policy
 
 
-def test_binary_frames_are_dropped_when_outbound_queue_is_full():
+def test_binary_frames_evict_oldest_when_outbound_queue_is_full():
     hub = Hub()
     phone, _ = make_conn(hub, "mobile")
     results = [hub.enqueue_frame(phone, bytes([i])) for i in range(OUTBOUND_QUEUE_MAXSIZE + 5)]
-    assert results.count(True) == OUTBOUND_QUEUE_MAXSIZE
-    assert results.count(False) == 5
+    assert results.count(True) == OUTBOUND_QUEUE_MAXSIZE + 5
+    assert results.count(False) == 0
     assert phone.dropped_frames == 5
     assert phone.queue.qsize() == OUTBOUND_QUEUE_MAXSIZE
-    # The frames kept are the first ones (FIFO); the newest were dropped.
-    assert drain_bytes(phone) == [bytes([i]) for i in range(OUTBOUND_QUEUE_MAXSIZE)]
+    # The oldest frames were evicted; the newest ones (and freshest frame) are kept.
+    kept = drain_bytes(phone)
+    assert kept == [bytes([i]) for i in range(5, OUTBOUND_QUEUE_MAXSIZE + 5)]
+    assert kept[-1] == bytes([OUTBOUND_QUEUE_MAXSIZE + 4])
 
 
 async def test_text_enqueue_waits_for_room_instead_of_dropping():
@@ -222,7 +224,9 @@ async def test_text_enqueue_waits_for_room_instead_of_dropping():
     task = asyncio.create_task(hub.enqueue_text(phone, '{"type":"presence"}'))
     await asyncio.sleep(0)
     assert not task.done()  # queue is full: reliable enqueue waits
-    assert hub.enqueue_frame(phone, b"dropped") is False  # frames still drop, never block
+    # Binary enqueue never blocks: it evicts the oldest binary frame instead.
+    assert hub.enqueue_frame(phone, b"fresh") is True
+    assert phone.dropped_frames == 1
 
     phone.queue.get_nowait()
     assert await asyncio.wait_for(task, 1.0) is True
@@ -234,6 +238,7 @@ async def test_text_enqueue_waits_for_room_instead_of_dropping():
     assert len(items) == OUTBOUND_QUEUE_MAXSIZE
     assert all(item.kind == "bytes" for item in items[:-1])
     assert items[-1].kind == "text" and items[-1].data == '{"type":"presence"}'
+    assert any(item.kind == "bytes" and item.data == b"fresh" for item in items)
 
 
 async def test_counts_and_forward_frame_skip_offline_devices():

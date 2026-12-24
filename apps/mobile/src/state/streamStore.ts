@@ -2,10 +2,14 @@
  * Latest-frame-wins screen stream store.
  *
  * Only the Desktop view subscribes (via useSyncExternalStore), so frames
- * never re-render the rest of the app. Every frame becomes a Blob URL; the
- * previous URL is revoked ~1.5 s after it has been replaced, which is long
- * enough for the <img> to have committed and started decoding it while
- * keeping memory bounded.
+ * never re-render the rest of the app. `snapshot.frame` always points at the
+ * newest frame, but listeners are notified at most once per animation frame
+ * (the last pushed frame wins): at 60 fps this coalesces bursts of frames
+ * into one React render and keeps pointer input responsive.
+ *
+ * Every frame becomes a Blob URL; the previous URL is revoked ~2 s after it
+ * has been replaced, which is long enough for the <img> to have committed and
+ * started decoding it at 60 fps while keeping memory bounded.
  */
 import type { FrameHeader } from '../lib/types';
 
@@ -25,7 +29,7 @@ export interface StreamSnapshot {
   version: number;
 }
 
-const REVOKE_DELAY_MS = 1500;
+export const REVOKE_DELAY_MS = 2000;
 
 export class StreamStore {
   private listeners = new Set<() => void>();
@@ -35,6 +39,8 @@ export class StreamStore {
   private frameTimes: number[] = [];
   private counter = 0;
   private totalFrames = 0;
+  /** Pending requestAnimationFrame handle for coalesced listener notifications. */
+  private rafId: number | null = null;
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -70,12 +76,13 @@ export class StreamStore {
       n: this.counter,
     };
     this.snapshot = { frame, version: this.snapshot.version + 1 };
-    this.emit();
+    this.scheduleEmit();
     this.scheduleRevoke();
   }
 
   /** Drops the current frame (e.g. leaving the Desktop tab or disconnecting). */
   clear(): void {
+    this.cancelScheduledEmit();
     const previous = this.snapshot.frame;
     if (previous) this.retire(previous.url);
     this.frameTimes = [];
@@ -98,6 +105,29 @@ export class StreamStore {
 
   get frameCount(): number {
     return this.totalFrames;
+  }
+
+  /**
+   * Notifies subscribers once on the next animation frame. `snapshot` is already
+   * updated, so the single render reads the newest frame. Falls back to a
+   * synchronous notification when requestAnimationFrame is unavailable.
+   */
+  private scheduleEmit(): void {
+    if (this.rafId !== null) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.emit();
+      return;
+    }
+    this.rafId = requestAnimationFrame(() => {
+      this.rafId = null;
+      this.emit();
+    });
+  }
+
+  private cancelScheduledEmit(): void {
+    if (this.rafId === null) return;
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.rafId);
+    this.rafId = null;
   }
 
   private emit(): void {
@@ -148,6 +178,7 @@ export class StreamStore {
 
   /** Revokes everything immediately (tests / app teardown). */
   dispose(): void {
+    this.cancelScheduledEmit();
     if (this.revokeTimer !== null) {
       clearTimeout(this.revokeTimer);
       this.revokeTimer = null;

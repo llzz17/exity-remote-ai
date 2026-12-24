@@ -35,9 +35,35 @@ try:  # версия пакета
 except Exception:  # pragma: no cover
     AGENT_VERSION = "1.0.0"
 
-MIN_STREAM_QUALITY = 35
-MAX_STREAM_QUALITY = 72
-STREAM_DEBOUNCE_SECONDS = 2.0
+MIN_STREAM_QUALITY = 40
+MAX_STREAM_QUALITY = 85
+MAX_STREAM_FPS = 60.0
+# Лестница эффективного FPS для адаптации: вниз по ступеням при плохом канале,
+# вверх — к запрошенному клиентом значению.
+STREAM_FPS_LADDER = (60.0, 50.0, 40.0, 30.0, 24.0, 15.0)
+STREAM_MIN_EFFECTIVE_FPS = 15.0
+STREAM_QUALITY_DOWN_STEP = 5
+STREAM_QUALITY_UP_STEP = 3
+# «Плохо» — приём ниже 80% от эффективной цели (46 из 60 — уже плохо:
+# сначала снижаем качество, чтобы поднять фактический FPS, а не режем FPS).
+STREAM_FPS_BAD_RATIO = 0.8
+# «Совсем провальный» приём — FPS снижается сразу, даже если качество не на полу.
+STREAM_FPS_CRITICAL_RATIO = 0.4
+# «Хорошо» — не ниже 90% от цели и RTT < 180 мс (туннель с RTT ~247 мс не
+# поднимает качество обратно, чтобы не было качелей).
+STREAM_FPS_GOOD_RATIO = 0.9
+STREAM_RTT_BAD_MS = 300.0
+STREAM_RTT_GOOD_MS = 180.0
+STREAM_BAD_STREAK_TO_DOWNGRADE = 2
+STREAM_GOOD_STREAK_TO_UPGRADE = 4
+# Минимальный интервал между любыми изменениями настроек потока (против качелей).
+STREAM_DOWNGRADE_MIN_INTERVAL = 2.5
+STREAM_UPGRADE_MIN_INTERVAL = 3.0
+# Восстановление — только после непрерывно хороших фидбэков не менее 4 с.
+STREAM_RECOVERY_STABLE_SECONDS = 4.0
+STREAM_STALL_SECONDS = 3.0
+STREAM_RESTART_COOLDOWN_SECONDS = 3.0
+STREAM_WATCHDOG_INTERVAL_SECONDS = 1.0
 FILE_TASKS_LIMIT = 64
 
 
@@ -59,6 +85,37 @@ def _as_float(value: Any, default: float, low: float, high: float) -> float:
     if isinstance(value, bool) or number != number or number in (float("inf"), float("-inf")):
         return default
     return max(low, min(high, number))
+
+
+def _feedback_number(value: Any) -> float | None:
+    """Неотрицательное число из stream_feedback (recvFps / rttMs), иначе None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return max(0.0, number)
+
+
+def _next_lower_fps(current: float, requested: float) -> float:
+    """Следующая нижняя ступень FPS (не ниже min(requested, 15))."""
+    floor = min(float(requested), STREAM_MIN_EFFECTIVE_FPS)
+    candidates = [rung for rung in STREAM_FPS_LADDER if floor <= rung < current - 1e-6]
+    if candidates:
+        return float(max(candidates))
+    if current > floor + 1e-6:
+        return float(max(floor, current - 5.0))
+    return float(current)
+
+
+def _next_higher_fps(current: float, requested: float) -> float:
+    """Следующая верхняя ступень FPS (не выше запрошенного значения)."""
+    candidates = [rung for rung in STREAM_FPS_LADDER if current + 1e-6 < rung <= requested + 1e-6]
+    if candidates:
+        return float(min(candidates))
+    if current + 1e-6 < requested:
+        return float(requested)
+    return float(current)
 
 
 class AuditLog:
@@ -192,12 +249,25 @@ class AgentRuntime:
         # Stream state
         self._stream_active = False
         self._stream_settings: Any | None = None
-        self._base_quality = 58
-        self._current_quality = 58
-        self._last_quality_change = 0.0
+        # Запрошенные клиентом значения (потолок для адаптации) и эффективные
+        # (то, что реально применяется к захвату).
+        self._requested_fps = 14.0
+        self._effective_fps = 14.0
+        self._requested_quality = 58
+        self._effective_quality = 58
+        self._base_quality = 58  # совместимость: база = запрошенное качество
+        self._current_quality = 58  # совместимость: текущее эффективное качество
+        self._bad_streak = 0
+        self._good_streak = 0
+        self._good_since = 0.0  # monotonic: начало текущей серии «хороших» фидбэков
+        self._last_adapt_change = 0.0
+        self._last_frame_ts = 0.0
+        self._stream_started_ts = 0.0
+        self._last_stream_restart = 0.0
         self._latest_frame: tuple[dict[str, Any], bytes] | None = None
         self._frame_event = asyncio.Event()
         self._frame_sender_task: asyncio.Task[None] | None = None
+        self._stream_watchdog_task: asyncio.Task[None] | None = None
         self._stream_lock = asyncio.Lock()
         self._pairing: dict[str, Any] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -212,6 +282,7 @@ class AgentRuntime:
         self.loop = asyncio.get_running_loop()
         self._stopping = False
         self._frame_sender_task = asyncio.create_task(self._frame_sender_loop(), name="exity-frame-sender")
+        self._stream_watchdog_task = asyncio.create_task(self._stream_watchdog_loop(), name="exity-stream-watchdog")
         self.relay.start()
         await self._start_tunnel()
 
@@ -317,6 +388,14 @@ class AgentRuntime:
                 await sender
             except (asyncio.CancelledError, Exception):
                 pass
+        watchdog = self._stream_watchdog_task
+        self._stream_watchdog_task = None
+        if watchdog is not None and not watchdog.done():
+            watchdog.cancel()
+            try:
+                await watchdog
+            except (asyncio.CancelledError, Exception):
+                pass
         for task in list(self._tasks):
             task.cancel()
         if self._tasks:
@@ -400,10 +479,14 @@ class AgentRuntime:
         stream: dict[str, Any] = {"active": self._stream_active}
         settings = self._stream_settings
         if settings is not None:
-            stream["fps"] = float(getattr(settings, "max_fps", 14.0))
+            # fps/quality — эффективные (после адаптации) значения; requested* —
+            # то, что запросил клиент. Доп. поля, старые ключи сохранены.
+            stream["fps"] = float(self._effective_fps)
             stream["width"] = int(getattr(settings, "max_width", 960))
             stream["height"] = int(getattr(settings, "max_height", 540))
-            stream["quality"] = int(self._current_quality)
+            stream["quality"] = int(self._effective_quality)
+            stream["requestedFps"] = float(self._requested_fps)
+            stream["requestedQuality"] = int(self._requested_quality)
         return {
             "t": "status",
             "remoteEnabled": self.config.remote_enabled,
@@ -512,6 +595,7 @@ class AgentRuntime:
         if not self._stream_active or not self.config.remote_enabled or self._stopping:
             return
         self._latest_frame = (header, jpeg)
+        self._last_frame_ts = time.monotonic()
         self._frame_event.set()
 
     def _on_capture_error(self, message: str) -> None:
@@ -520,23 +604,34 @@ class AgentRuntime:
     async def _frame_sender_loop(self) -> None:
         try:
             while True:
-                await self._frame_event.wait()
-                self._frame_event.clear()
-                if not (self._stream_active and self.config.remote_enabled and self.relay.connected and self._phones_online > 0):
-                    continue
-                frame = self._latest_frame
-                if frame is None:
-                    continue
-                header, jpeg = frame
                 try:
-                    blob = encrypt_frame(self._key, self.config.device_id, header, jpeg)
-                except CryptoError:
-                    logger.exception("Не удалось зашифровать кадр")
-                    continue
-                try:
-                    await self.relay.send_bytes(blob)
+                    await self._frame_event.wait()
+                    self._frame_event.clear()
+                    if not (self._stream_active and self.config.remote_enabled and self.relay.connected and self._phones_online > 0):
+                        continue
+                    frame = self._latest_frame
+                    if frame is None:
+                        continue
+                    header, jpeg = frame
+                    try:
+                        blob = encrypt_frame(self._key, self.config.device_id, header, jpeg)
+                    except CryptoError:
+                        logger.exception("Не удалось зашифровать кадр")
+                        continue
+                    except Exception:
+                        logger.exception("Не удалось подготовить кадр к отправке")
+                        continue
+                    try:
+                        await self.relay.send_bytes(blob)
+                    except Exception:
+                        logger.debug("Не удалось отправить кадр в relay", exc_info=True)
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
-                    logger.debug("Не удалось отправить кадр в relay", exc_info=True)
+                    # Любая неожиданная ошибка итерации не должна убивать цикл
+                    # отправки кадров (иначе поток «залипает» без изображения).
+                    logger.exception("Ошибка в цикле отправки кадров")
+                    await asyncio.sleep(0.01)
         except asyncio.CancelledError:
             raise
 
@@ -546,17 +641,31 @@ class AgentRuntime:
         from .capture import StreamSettings
         max_width = _as_int(msg.get("maxWidth"), 960, 320, 1920)
         max_height = _as_int(msg.get("maxHeight"), 540, 240, 1200)
-        max_fps = _as_float(msg.get("maxFps"), 14.0, 1.0, 30.0)
+        max_fps = _as_float(msg.get("maxFps"), 14.0, 1.0, MAX_STREAM_FPS)
         quality = _as_int(msg.get("quality"), 58, MIN_STREAM_QUALITY, MAX_STREAM_QUALITY)
         settings = StreamSettings(max_width=max_width, max_height=max_height, quality=quality, max_fps=max_fps)
         async with self._stream_lock:
             if not self.config.remote_enabled:
                 return
+            # Новый stream_start сбрасывает всю адаптацию: эффективные значения
+            # снова равны запрошенным, серии «плохо/хорошо» обнулены.
+            self._requested_fps = max_fps
+            self._effective_fps = max_fps
+            self._requested_quality = quality
+            self._effective_quality = quality
             self._base_quality = quality
             self._current_quality = quality
-            self._last_quality_change = 0.0
+            self._bad_streak = 0
+            self._good_streak = 0
+            self._good_since = 0.0
+            now = time.monotonic()
+            self._last_adapt_change = now
+            self._stream_started_ts = now
+            self._last_frame_ts = now
+            self._last_stream_restart = 0.0
             self._stream_settings = settings
             self._latest_frame = None
+            self._frame_event.clear()
             self._stream_active = True
             try:
                 await asyncio.to_thread(self.capture.start, settings)
@@ -575,6 +684,10 @@ class AgentRuntime:
             was_active = self._stream_active
             self._stream_active = False
             self._latest_frame = None
+            self._frame_event.clear()
+            self._bad_streak = 0
+            self._good_streak = 0
+            self._good_since = 0.0
             try:
                 await asyncio.to_thread(self.capture.stop)
             except Exception:
@@ -585,37 +698,203 @@ class AgentRuntime:
             await self._broadcast_status()
 
     def _handle_stream_feedback(self, msg: dict[str, Any]) -> None:
+        """Адаптация потока по фидбэку телефона (recvFps/rttMs).
+
+        Приоритет «качество → FPS»: при устойчиво плохом приёме
+        (STREAM_BAD_STREAK_TO_DOWNGRADE фидбэков подряд, где
+        recvFps < 0.8·effective или rtt > 300 мс) сначала снижаем качество
+        (−5…−6), чтобы поднять фактический FPS; и только когда качество уже
+        на полу MIN_STREAM_QUALITY или приём совсем провальный
+        (recvFps < 0.4·effective) — снижаем эффективный FPS по лестнице.
+        Повышение — только после STREAM_GOOD_STREAK_TO_UPGRADE «хороших»
+        фидбэков подряд (recvFps >= 0.9·effective и rtt < 180 мс) и не менее
+        STREAM_RECOVERY_STABLE_SECONDS секунд непрерывно хорошего приёма;
+        между любыми изменениями — не менее 2.5–3 с (против качелей).
+        Никаких мгновенных обвалов от одного фидбэка.
+        """
         settings = self._stream_settings
         if not self._stream_active or settings is None:
             return
-        target = float(getattr(settings, "max_fps", 14.0))
-        recv_raw = msg.get("recvFps")
-        recv: float | None = None
-        if isinstance(recv_raw, (int, float)) and not isinstance(recv_raw, bool) and recv_raw == recv_raw:
-            recv = max(0.0, float(recv_raw))
-        rtt: float | None = None
-        rtt_raw = msg.get("rttMs")
-        if isinstance(rtt_raw, (int, float)) and not isinstance(rtt_raw, bool) and rtt_raw == rtt_raw:
-            rtt = max(0.0, float(rtt_raw))
+        effective_fps = float(self._effective_fps)
+        recv = _feedback_number(msg.get("recvFps"))
+        rtt = _feedback_number(msg.get("rttMs"))
         now = time.monotonic()
-        quality = self._current_quality
-        new_quality = quality
-        if recv is not None and recv < target * 0.55:
-            new_quality = quality - 8
-        elif rtt is not None and rtt > 350:
-            new_quality = quality - 6
-        elif (recv is None or recv >= target * 0.8) and (rtt is None or rtt < 160):
-            if now - self._last_quality_change > STREAM_DEBOUNCE_SECONDS:
-                new_quality = quality + 3
-        new_quality = max(MIN_STREAM_QUALITY, min(self._base_quality, new_quality))
-        if new_quality != quality:
-            self._current_quality = new_quality
-            self._last_quality_change = now
+        if recv is None and rtt is None:
+            # Фидбэк без метрик (например, только targetFps от старого клиента)
+            # адаптацию не двигает.
+            self._bad_streak = 0
+            self._good_streak = 0
+            self._good_since = 0.0
+            return
+
+        bad = False
+        good = False
+        if recv is not None and recv < effective_fps * STREAM_FPS_BAD_RATIO:
+            bad = True
+        if rtt is not None and rtt > STREAM_RTT_BAD_MS:
+            bad = True
+        if (recv is None or recv >= effective_fps * STREAM_FPS_GOOD_RATIO) and (
+            rtt is None or rtt < STREAM_RTT_GOOD_MS
+        ):
+            good = True
+
+        if bad:
+            self._bad_streak += 1
+            self._good_streak = 0
+            self._good_since = 0.0
+        elif good:
+            self._good_streak += 1
+            self._bad_streak = 0
+            if self._good_since <= 0.0:
+                self._good_since = now
+        else:
+            # Промежуточный фидбэк (например, 0.8–0.9 от цели или RTT 180–300):
+            # не снижаемся и не поднимаемся, серии сбрасываем.
+            self._bad_streak = 0
+            self._good_streak = 0
+            self._good_since = 0.0
+            return
+
+        if self._bad_streak >= STREAM_BAD_STREAK_TO_DOWNGRADE:
+            if now - self._last_adapt_change >= STREAM_DOWNGRADE_MIN_INTERVAL:
+                critical = recv is not None and recv < effective_fps * STREAM_FPS_CRITICAL_RATIO
+                if self._apply_stream_downgrade(critical=critical):
+                    logger.info(
+                        "Адаптация потока (снижение%s): fps %.0f, качество %d",
+                        ", критический приём" if critical else "",
+                        self._effective_fps, self._effective_quality,
+                    )
+                self._last_adapt_change = now
+                self._bad_streak = 0
+                self._good_streak = 0
+                self._good_since = 0.0
+        elif self._good_streak >= STREAM_GOOD_STREAK_TO_UPGRADE:
+            stable = now - self._good_since >= STREAM_RECOVERY_STABLE_SECONDS
+            if stable and now - self._last_adapt_change >= STREAM_UPGRADE_MIN_INTERVAL:
+                if self._apply_stream_upgrade():
+                    logger.info(
+                        "Адаптация потока (повышение): fps %.0f, качество %d",
+                        self._effective_fps, self._effective_quality,
+                    )
+                self._last_adapt_change = now
+                self._good_streak = 0
+                self._good_since = 0.0
+
+    def _set_effective_settings(self, *, fps: float | None = None, quality: int | None = None) -> bool:
+        """Применить эффективные fps/quality к захвату (в пределах запрошенного)."""
+        settings = self._stream_settings
+        if settings is None:
+            return False
+        current_fps = float(self._effective_fps)
+        current_quality = int(self._effective_quality)
+        new_fps = current_fps if fps is None else float(fps)
+        new_quality = current_quality if quality is None else int(quality)
+        new_fps = max(1.0, min(float(self._requested_fps), new_fps))
+        new_quality = max(MIN_STREAM_QUALITY, min(int(self._requested_quality), new_quality))
+        if abs(new_fps - current_fps) < 1e-6 and new_quality == current_quality:
+            return False
+        from .capture import StreamSettings
+        new_settings = StreamSettings(
+            max_width=int(getattr(settings, "max_width", 960)),
+            max_height=int(getattr(settings, "max_height", 540)),
+            quality=int(new_quality),
+            max_fps=float(new_fps),
+        )
+        self._effective_fps = float(new_fps)
+        self._effective_quality = int(new_quality)
+        self._current_quality = int(new_quality)
+        self._stream_settings = new_settings
+        try:
+            self.capture.update_settings(new_settings)
+        except Exception:
+            logger.debug("Не удалось применить настройки потока", exc_info=True)
+        return True
+
+    def _apply_stream_downgrade(self, *, critical: bool = False) -> bool:
+        """Один шаг снижения. Приоритет — качество, а не FPS:
+        - обычный плохой приём: качество −5 (до пола MIN_STREAM_QUALITY);
+        - качество уже на полу или критический приём (recv < 0.4·effective):
+          эффективный FPS на ступень вниз по лестнице; если FPS уже на
+          минимуме — добираем качеством.
+        Возвращает True, если настройки изменились.
+        """
+        fps = float(self._effective_fps)
+        quality = int(self._effective_quality)
+        if critical:
+            new_fps = _next_lower_fps(fps, self._requested_fps)
+            if abs(new_fps - fps) >= 1e-6:
+                return self._set_effective_settings(fps=new_fps)
+            if quality > MIN_STREAM_QUALITY:
+                return self._set_effective_settings(
+                    quality=max(MIN_STREAM_QUALITY, quality - STREAM_QUALITY_DOWN_STEP)
+                )
+            return False
+        if quality > MIN_STREAM_QUALITY:
+            return self._set_effective_settings(
+                quality=max(MIN_STREAM_QUALITY, quality - STREAM_QUALITY_DOWN_STEP)
+            )
+        new_fps = _next_lower_fps(fps, self._requested_fps)
+        if abs(new_fps - fps) >= 1e-6:
+            return self._set_effective_settings(fps=new_fps)
+        return False
+
+    def _apply_stream_upgrade(self) -> bool:
+        """Один шаг восстановления: качество +3 (не выше base) и, если
+        effective FPS ниже запрошенного, подъём FPS на ступень лестницы."""
+        fps = float(self._effective_fps)
+        quality = int(self._effective_quality)
+        new_quality = min(int(self._requested_quality), quality + STREAM_QUALITY_UP_STEP)
+        new_fps = _next_higher_fps(fps, self._requested_fps)
+        return self._set_effective_settings(fps=new_fps, quality=new_quality)
+
+    # =====================================================================
+    # Watchdog потока экрана
+    # =====================================================================
+    async def _stream_watchdog_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(STREAM_WATCHDOG_INTERVAL_SECONDS)
+                try:
+                    await self._check_stream_watchdog()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Ошибка watchdog потока экрана")
+        except asyncio.CancelledError:
+            raise
+
+    async def _check_stream_watchdog(self) -> bool:
+        """Если поток активен, но кадров нет дольше STREAM_STALL_SECONDS —
+        перезапустить захват (не чаще раза в STREAM_RESTART_COOLDOWN_SECONDS).
+        Возвращает True, если перезапуск был выполнен.
+        """
+        if not self._stream_active or self._stopping:
+            return False
+        now = time.monotonic()
+        last_activity = max(self._last_frame_ts, self._stream_started_ts)
+        if now - last_activity < STREAM_STALL_SECONDS:
+            return False
+        if now - self._last_stream_restart < STREAM_RESTART_COOLDOWN_SECONDS:
+            return False
+        async with self._stream_lock:
+            settings = self._stream_settings
+            if not self._stream_active or self._stopping or settings is None:
+                return False
+            self._last_stream_restart = now
+            logger.warning(
+                "Поток экрана: кадры не поступают %.1f с — перезапускаю захват",
+                now - last_activity,
+            )
             try:
-                self.capture.set_quality(new_quality)
-                logger.debug("Адаптивное качество потока: %s → %s", quality, new_quality)
+                await asyncio.to_thread(self.capture.stop)
+                await asyncio.to_thread(self.capture.start, settings)
             except Exception:
-                logger.debug("Не удалось применить качество потока", exc_info=True)
+                logger.exception("Не удалось перезапустить захват экрана")
+                return False
+            self._stream_started_ts = time.monotonic()
+            self._latest_frame = None
+            self._frame_event.clear()
+        return True
 
     # =====================================================================
     # Входящие сообщения телефона

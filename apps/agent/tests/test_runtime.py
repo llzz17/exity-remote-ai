@@ -19,6 +19,7 @@ from exity_agent.crypto import (
     make_pairing_proof,
 )
 from exity_agent.errors import ActionError, PairingError
+import exity_agent.runtime as runtime_module
 from exity_agent.runtime import AgentRuntime
 
 
@@ -72,6 +73,7 @@ class FakeCapture:
         self.quality = None
         self.stop_calls = 0
         self.start_calls = 0
+        self.update_calls = 0
 
     def screen_size(self):
         return (1920, 1080)
@@ -84,9 +86,13 @@ class FakeCapture:
 
     def update_settings(self, settings):
         self.settings = settings
+        self.quality = settings.quality
+        self.update_calls += 1
 
     def set_quality(self, quality):
         self.quality = quality
+        if self.settings is not None:
+            self.settings.quality = quality
 
     def stop(self, timeout: float = 3.0):
         self.started = False
@@ -176,6 +182,26 @@ async def wait_until(predicate, timeout: float = 2.0):
     raise AssertionError("Условие не выполнилось за отведённое время")
 
 
+def age_recovery_state(runtime: AgentRuntime, *, seconds: float = 10.0) -> None:
+    """Симулировать, что с последнего изменения и начала серии good прошло
+    достаточно времени (тесты не спят реальные 2.5–4 с)."""
+    runtime._last_adapt_change = time.monotonic() - seconds
+    if runtime._good_since > 0.0:
+        runtime._good_since = time.monotonic() - seconds
+
+
+async def send_good_burst(runtime: AgentRuntime, count: int, *, recv_fps: float = 60.0, rtt_ms: float = 10.0) -> None:
+    for _ in range(count):
+        age_recovery_state(runtime)
+        await phone_says(runtime, {"t": "stream_feedback", "recvFps": recv_fps, "rttMs": rtt_ms})
+
+
+async def send_bad_pair(runtime: AgentRuntime, *, recv_fps: float = 46.0, rtt_ms: float = 247.0) -> None:
+    for _ in range(2):
+        runtime._last_adapt_change = 0.0
+        await phone_says(runtime, {"t": "stream_feedback", "recvFps": recv_fps, "rttMs": rtt_ms})
+
+
 @pytest.mark.asyncio
 async def test_hello_status_history_and_ping(tmp_path, monkeypatch):
     runtime, relay, capture, inputs, orch = make_runtime(tmp_path, monkeypatch)
@@ -241,22 +267,44 @@ async def test_stream_start_frames_quality_adaptation_and_stop(tmp_path, monkeyp
         await phone_says(runtime, {"t": "stream_start", "maxWidth": 5000, "maxHeight": 100, "quality": 120, "maxFps": 100})
         assert capture.started and runtime._stream_active
         assert capture.settings.max_width == 1920 and capture.settings.max_height == 240
-        assert capture.settings.max_fps == 30.0 and capture.settings.quality == 72
-        header = {"t": "frame", "seq": 1, "ts": int(time.time() * 1000), "w": 640, "h": 360, "q": 72, "fps": 14.0,
+        assert capture.settings.max_fps == 60.0 and capture.settings.quality == 85
+        assert runtime._requested_fps == 60.0 and runtime._effective_fps == 60.0
+        assert runtime._requested_quality == 85 and runtime._effective_quality == 85
+        header = {"t": "frame", "seq": 1, "ts": int(time.time() * 1000), "w": 640, "h": 360, "q": 85, "fps": 14.0,
                   "cursor": {"x": 0.5, "y": 0.5, "visible": True}, "screen": {"width": 1920, "height": 1080}}
         runtime._set_latest_frame(header, b"\xff\xd8fakejpeg\xff\xd9")
+        assert runtime._last_frame_ts > 0.0
         await wait_until(lambda: len(relay.sent_bytes) >= 1)
         parsed_header, data = decrypt_frame(runtime._key, runtime.config.device_id, relay.sent_bytes[-1])
         assert parsed_header == header and data == b"\xff\xd8fakejpeg\xff\xd9"
-        # Адаптивное снижение качества
+        # Один плохой фидбэк — гистерезис: ничего не меняем (раньше качество
+        # мгновенно падало на 8).
+        runtime._last_adapt_change = 0.0
         await phone_says(runtime, {"t": "stream_feedback", "recvFps": 1.0, "rttMs": 500, "targetFps": 20})
-        assert capture.quality == 64 and runtime._current_quality == 64
+        assert capture.quality == 85 and runtime._effective_quality == 85
+        assert capture.settings.max_fps == 60.0 and runtime._effective_fps == 60.0
+        # Второй подряд плохой — приоритет «качество → FPS»: сначала только
+        # качество −5, эффективный FPS остаётся 60 (recv 0.5 — критический
+        # приём < 0.4·60, поэтому здесь снижается именно FPS)
+        runtime._last_adapt_change = 0.0
         await phone_says(runtime, {"t": "stream_feedback", "recvFps": 0.5})
-        assert capture.quality == 56
-        # Не поднимаем выше базового качества
-        runtime._last_quality_change = 0.0
-        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 50, "rttMs": 10})
-        assert capture.quality <= 72
+        assert capture.settings.max_fps == 50.0 and runtime._effective_fps == 50.0
+        assert capture.quality == 85 and runtime._effective_quality == 85
+        # 4 хороших подряд (и ≥4 с стабильно хорошего приёма) поднимают FPS к
+        # запрошенному и качество на 3
+        await send_good_burst(runtime, 4, recv_fps=60.0, rtt_ms=10.0)
+        assert runtime._effective_fps == 60.0 and capture.settings.max_fps == 60.0
+        assert runtime._effective_quality == 85 and capture.quality == 85
+        # Теперь обычный (не критический) плохой приём: 2 подряд → качество −5,
+        # FPS не трогаем (оно уже 60)
+        await send_bad_pair(runtime, recv_fps=46.0, rtt_ms=247.0)
+        assert runtime._effective_fps == 60.0 and capture.settings.max_fps == 60.0
+        assert runtime._effective_quality == 80 and capture.quality == 80
+        assert runtime._current_quality == 80
+        # Ни FPS, ни качество не поднимаются выше запрошенных (60 / 85)
+        await send_good_burst(runtime, 16, recv_fps=60.0, rtt_ms=10.0)
+        assert runtime._effective_fps == 60.0 and runtime._effective_quality == 85
+        assert capture.settings.max_fps == 60.0 and capture.quality == 85
         # Кадры не отправляются после остановки
         await phone_says(runtime, {"t": "stream_stop"})
         assert not runtime._stream_active and not capture.started
@@ -265,6 +313,263 @@ async def test_stream_start_frames_quality_adaptation_and_stop(tmp_path, monkeyp
         await asyncio.sleep(0.1)
         assert len(relay.sent_bytes) == sent_count
         assert messages(runtime, relay)[-1]["t"] == "status"
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_stream_new_start_resets_adaptation_and_status_reports_effective(tmp_path, monkeypatch):
+    runtime, relay, capture, inputs, orch = make_runtime(tmp_path, monkeypatch)
+    await runtime.start()
+    try:
+        await runtime._handle_relay_message({"type": "presence", "agentOnline": True, "phonesOnline": 1})
+        await phone_says(runtime, {"t": "stream_start", "maxWidth": 1600, "maxHeight": 1000, "quality": 78, "maxFps": 60})
+        assert capture.settings.max_width == 1600 and capture.settings.max_height == 1000
+        assert capture.settings.max_fps == 60.0 and capture.settings.quality == 78
+        # два «плохих» подряд → качество −5 (73), эффективный FPS остаётся 60
+        for _ in range(2):
+            runtime._last_adapt_change = 0.0
+            await phone_says(runtime, {"t": "stream_feedback", "recvFps": 40, "rttMs": 100})
+        assert runtime._effective_fps == 60.0 and capture.settings.max_fps == 60.0
+        assert runtime._effective_quality == 73 and capture.quality == 73
+        status = runtime._build_status()["stream"]
+        assert status["fps"] == 60.0 and status["quality"] == 73
+        assert status["requestedFps"] == 60.0 and status["requestedQuality"] == 78
+        assert status["width"] == 1600 and status["height"] == 1000
+        # новый stream_start сбрасывает серии и возвращает запрошенные значения
+        await phone_says(runtime, {"t": "stream_start", "maxWidth": 1600, "maxHeight": 1000, "quality": 78, "maxFps": 60})
+        assert runtime._effective_fps == 60.0 and runtime._effective_quality == 78
+        assert runtime._requested_fps == 60.0 and runtime._requested_quality == 78
+        assert capture.settings.max_fps == 60.0 and capture.settings.quality == 78
+        assert runtime._bad_streak == 0 and runtime._good_streak == 0
+        # «промежуточный» фидбэк сбрасывает серии и ничего не меняет
+        runtime._last_adapt_change = 0.0
+        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 5})
+        assert runtime._bad_streak == 1
+        # 52/60 = 0.87 — не плохо (<0.8) и не хорошо (<0.9): нейтральный фидбэк
+        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 52, "rttMs": 100})
+        assert runtime._bad_streak == 0 and runtime._good_streak == 0
+        assert runtime._effective_fps == 60.0 and runtime._effective_quality == 78
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_stream_adaptation_respects_floor_and_requested_ceiling(tmp_path, monkeypatch):
+    runtime, relay, capture, inputs, orch = make_runtime(tmp_path, monkeypatch)
+    await runtime.start()
+    try:
+        await runtime._handle_relay_message({"type": "presence", "agentOnline": True, "phonesOnline": 1})
+        await phone_says(runtime, {"t": "stream_start", "maxWidth": 1280, "maxHeight": 720, "quality": 70, "maxFps": 60})
+        # Не критический, но плохой приём (0.6 от цели): сначала качество до
+        # пола 40 (6 шагов по −5), затем FPS по лестнице до 15 (5 шагов)
+        for _ in range(16):
+            recv = runtime._effective_fps * 0.6
+            for _ in range(2):
+                runtime._last_adapt_change = 0.0
+                await phone_says(runtime, {"t": "stream_feedback", "recvFps": recv, "rttMs": 100})
+            if runtime._effective_fps == 15.0 and runtime._effective_quality == 40:
+                break
+        assert runtime._effective_fps == 15.0
+        assert runtime._effective_quality == 40
+        assert capture.settings.max_fps == 15.0 and capture.settings.quality == 40
+        # ниже минимума (15 fps / 40 качество) не опускаемся
+        for _ in range(3):
+            runtime._last_adapt_change = 0.0
+            await phone_says(runtime, {"t": "stream_feedback", "recvFps": 0, "rttMs": 900})
+        assert runtime._effective_fps == 15.0 and runtime._effective_quality == 40
+        # подъём идёт ступенями (качество +3 и FPS на ступень) и упирается в
+        # запрошенные 60 fps / 70 качество
+        await send_good_burst(runtime, 48, recv_fps=60.0, rtt_ms=10.0)
+        assert runtime._effective_fps == 60.0
+        assert runtime._effective_quality == 70
+        assert capture.settings.max_fps == 60.0 and capture.settings.quality == 70
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_stream_adaptation_prefers_quality_over_fps_in_tunnel_scenario(tmp_path, monkeypatch):
+    """Сценарий пользователя: 46 из 60 fps при RTT 247 мс (Cloudflare tunnel).
+    Приоритет «качество → FPS»: сначала качество снижается до пола, FPS
+    остаётся 60; и только на полу качества снижается эффективный FPS."""
+    runtime, relay, capture, inputs, orch = make_runtime(tmp_path, monkeypatch)
+    await runtime.start()
+    try:
+        await runtime._handle_relay_message({"type": "presence", "agentOnline": True, "phonesOnline": 1})
+        await phone_says(runtime, {"t": "stream_start", "maxWidth": 1404, "maxHeight": 1000, "quality": 75, "maxFps": 60})
+        assert capture.settings.max_width == 1404 and capture.settings.max_height == 1000
+        assert capture.settings.quality == 75 and capture.settings.max_fps == 60.0
+        # 2 подряд: 46 < 0.8·60 = 48 → качество −5, FPS остаётся 60
+        await send_bad_pair(runtime, recv_fps=46.0, rtt_ms=247.0)
+        assert runtime._effective_fps == 60.0 and capture.settings.max_fps == 60.0
+        assert runtime._effective_quality == 70 and capture.quality == 70
+        # качество продолжает опускаться до пола 40, FPS всё ещё 60
+        for expected_quality in (65, 60, 55, 50, 45, 40):
+            await send_bad_pair(runtime, recv_fps=46.0, rtt_ms=247.0)
+            assert runtime._effective_quality == expected_quality and capture.quality == expected_quality
+            assert runtime._effective_fps == 60.0 and capture.settings.max_fps == 60.0
+        assert runtime._effective_quality == 40
+        # качество на полу и приём всё ещё плохой → снижается эффективный FPS
+        await send_bad_pair(runtime, recv_fps=46.0, rtt_ms=247.0)
+        assert runtime._effective_fps == 50.0 and capture.settings.max_fps == 50.0
+        assert runtime._effective_quality == 40
+        # при цели 50 приходит 46 (>= 0.8·50=40), RTT 247 (180..300) — нейтрально:
+        # больше ничего не меняем, без качелей
+        for _ in range(12):
+            runtime._last_adapt_change = 0.0
+            await phone_says(runtime, {"t": "stream_feedback", "recvFps": 46.0, "rttMs": 247.0})
+        assert runtime._effective_fps == 50.0 and runtime._effective_quality == 40
+        assert capture.settings.max_fps == 50.0 and capture.settings.quality == 40
+        assert runtime._bad_streak == 0 and runtime._good_streak == 0
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_stream_critical_reception_drops_fps_before_quality(tmp_path, monkeypatch):
+    runtime, relay, capture, inputs, orch = make_runtime(tmp_path, monkeypatch)
+    await runtime.start()
+    try:
+        await runtime._handle_relay_message({"type": "presence", "agentOnline": True, "phonesOnline": 1})
+        await phone_says(runtime, {"t": "stream_start", "maxWidth": 1280, "maxHeight": 720, "quality": 75, "maxFps": 60})
+        # recv 20 < 0.4·60 = 24 — критический приём: FPS вниз сразу, качество не трогаем
+        await send_bad_pair(runtime, recv_fps=20.0, rtt_ms=100.0)
+        assert runtime._effective_fps == 50.0 and capture.settings.max_fps == 50.0
+        assert runtime._effective_quality == 75 and capture.quality == 75
+        # восстановление: 4 good + ≥4 с стабильно → FPS назад к 60 (качество уже base)
+        await send_good_burst(runtime, 4, recv_fps=50.0, rtt_ms=10.0)
+        assert runtime._effective_fps == 60.0 and capture.settings.max_fps == 60.0
+        assert runtime._effective_quality == 75 and capture.quality == 75
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_stream_recovery_waits_for_sustained_good_metrics(tmp_path, monkeypatch):
+    runtime, relay, capture, inputs, orch = make_runtime(tmp_path, monkeypatch)
+    await runtime.start()
+    try:
+        await runtime._handle_relay_message({"type": "presence", "agentOnline": True, "phonesOnline": 1})
+        await phone_says(runtime, {"t": "stream_start", "maxWidth": 1280, "maxHeight": 720, "quality": 75, "maxFps": 60})
+        await send_bad_pair(runtime, recv_fps=40.0, rtt_ms=100.0)  # 40 < 48, не критично
+        assert runtime._effective_quality == 70 and runtime._effective_fps == 60.0
+        # 4 «хороших» подряд, но быстро (реальные секунды не прошли) — качество
+        # не поднимаем: нужна устойчивость >= 4 с
+        for _ in range(4):
+            await phone_says(runtime, {"t": "stream_feedback", "recvFps": 60.0, "rttMs": 10.0})
+        assert runtime._good_streak >= 4
+        assert runtime._effective_quality == 70 and capture.quality == 70
+        # прошло 4+ с непрерывно хорошего приёма — следующий good поднимает качество
+        age_recovery_state(runtime, seconds=10.0)
+        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 60.0, "rttMs": 10.0})
+        assert runtime._effective_quality == 73 and capture.quality == 73
+        assert runtime._effective_fps == 60.0
+        # серия good продолжается, но один плохой фидбэк сбрасывает счётчик устойчивости
+        for _ in range(3):
+            await phone_says(runtime, {"t": "stream_feedback", "recvFps": 60.0, "rttMs": 10.0})
+        assert runtime._good_streak == 3
+        runtime._last_adapt_change = time.monotonic() - 10.0
+        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 30.0, "rttMs": 100.0})  # плохо
+        assert runtime._good_streak == 0 and runtime._good_since == 0.0
+        assert runtime._effective_quality == 73 and runtime._effective_fps == 60.0
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_stream_tunnel_rtt_does_not_raise_quality(tmp_path, monkeypatch):
+    """При RTT 247 мс (туннель) «хорошо» не наступает (нужен RTT < 180), поэтому
+    качество не растёт обратно к базе — нет качелей; на LAN (RTT 12) растёт."""
+    runtime, relay, capture, inputs, orch = make_runtime(tmp_path, monkeypatch)
+    await runtime.start()
+    try:
+        await runtime._handle_relay_message({"type": "presence", "agentOnline": True, "phonesOnline": 1})
+        await phone_says(runtime, {"t": "stream_start", "maxWidth": 1404, "maxHeight": 1000, "quality": 75, "maxFps": 60})
+        await send_bad_pair(runtime, recv_fps=46.0, rtt_ms=247.0)
+        assert runtime._effective_quality == 70 and runtime._effective_fps == 60.0
+        for _ in range(12):
+            age_recovery_state(runtime, seconds=10.0)
+            await phone_says(runtime, {"t": "stream_feedback", "recvFps": 60.0, "rttMs": 247.0})
+        assert runtime._effective_quality == 70 and capture.quality == 70
+        assert runtime._effective_fps == 60.0 and capture.settings.max_fps == 60.0
+        assert runtime._good_streak == 0 and runtime._bad_streak == 0
+        # На LAN (RTT 12) тот же приём — хороший: качество возвращается к базе
+        await send_good_burst(runtime, 4, recv_fps=60.0, rtt_ms=12.0)
+        assert runtime._effective_quality == 73
+        await send_good_burst(runtime, 4, recv_fps=60.0, rtt_ms=12.0)
+        assert runtime._effective_quality == 75
+        assert runtime._effective_fps == 60.0
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_stream_watchdog_restarts_stalled_capture(tmp_path, monkeypatch):
+    # Фоновый watchdog не должен вмешиваться в ручные проверки этого теста.
+    monkeypatch.setattr(runtime_module, "STREAM_WATCHDOG_INTERVAL_SECONDS", 3600.0)
+    runtime, relay, capture, inputs, orch = make_runtime(tmp_path, monkeypatch)
+    await runtime.start()
+    try:
+        await runtime._handle_relay_message({"type": "presence", "agentOnline": True, "phonesOnline": 1})
+        await phone_says(runtime, {"t": "stream_start", "maxWidth": 800, "maxHeight": 600, "maxFps": 40, "quality": 64})
+        assert capture.start_calls == 1 and capture.started
+        # свежий поток watchdog не трогает
+        assert await runtime._check_stream_watchdog() is False
+        # «залипание»: кадров нет больше 3 с
+        stale = time.monotonic() - 10.0
+        runtime._last_frame_ts = stale
+        runtime._stream_started_ts = stale
+        assert await runtime._check_stream_watchdog() is True
+        assert capture.stop_calls == 1 and capture.start_calls == 2 and capture.started
+        assert capture.settings.max_fps == 40.0 and capture.settings.quality == 64
+        # повторный перезапуск — не чаще раза в ~3 с
+        runtime._last_frame_ts = stale
+        runtime._stream_started_ts = stale
+        assert await runtime._check_stream_watchdog() is False
+        assert capture.start_calls == 2
+        # после паузы cooldown — снова можно
+        runtime._last_stream_restart = time.monotonic() - 10.0
+        assert await runtime._check_stream_watchdog() is True
+        assert capture.start_calls == 3
+        # остановленный поток watchdog не трогает
+        await phone_says(runtime, {"t": "stream_stop"})
+        runtime._last_frame_ts = stale
+        runtime._stream_started_ts = stale
+        runtime._last_stream_restart = 0.0
+        assert await runtime._check_stream_watchdog() is False
+        assert capture.start_calls == 3
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_frame_sender_survives_unexpected_encrypt_error(tmp_path, monkeypatch):
+    runtime, relay, capture, inputs, orch = make_runtime(tmp_path, monkeypatch)
+    real_encrypt = runtime_module.encrypt_frame
+    state = {"n": 0}
+
+    def flaky_encrypt(*args, **kwargs):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise RuntimeError("boom-encrypt")
+        return real_encrypt(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_module, "encrypt_frame", flaky_encrypt)
+    await runtime.start()
+    try:
+        await runtime._handle_relay_message({"type": "presence", "agentOnline": True, "phonesOnline": 1})
+        await phone_says(runtime, {"t": "stream_start", "maxWidth": 640, "maxHeight": 360})
+        header = {"t": "frame", "seq": 1, "ts": int(time.time() * 1000), "w": 640, "h": 360, "q": 58, "fps": 10.0,
+                  "cursor": {"x": 0.5, "y": 0.5, "visible": True}, "screen": {"width": 1920, "height": 1080}}
+        runtime._set_latest_frame(header, b"\xff\xd8first\xff\xd9")
+        await wait_until(lambda: state["n"] >= 1)
+        await asyncio.sleep(0.05)
+        runtime._set_latest_frame(header, b"\xff\xd8second\xff\xd9")
+        await wait_until(lambda: len(relay.sent_bytes) >= 1)
+        assert state["n"] >= 2, "цикл отправки кадров умер после неожиданной ошибки"
+        _, data = decrypt_frame(runtime._key, runtime.config.device_id, relay.sent_bytes[-1])
+        assert data == b"\xff\xd8second\xff\xd9"
     finally:
         await runtime.stop()
 
