@@ -144,7 +144,7 @@ export const Touchpad = memo(function Touchpad({ enabled, aspect, sendInput }: T
     setSettingsOpen(false);
   }, [enabled, flush, resetPad]);
 
-  /* ---- block iOS scrolling / page pinch-zoom / selection ---- */
+  /* ---- block mobile browser scrolling / page pinch-zoom / selection ---- */
   useEffect(() => {
     const el = padRef.current;
     if (!el) return;

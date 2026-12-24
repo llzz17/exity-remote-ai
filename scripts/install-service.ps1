@@ -230,7 +230,7 @@ if ($Start) {
     }
     $null = Show-ExityStatus
     Write-Host ""
-    Write-Host "Дальше: .\scripts\open-panel.cmd — нажмите «Подготовить привязку iPhone по QR-коду»." -ForegroundColor Green
+    Write-Host "Дальше: .\scripts\open-panel.cmd — нажмите «Подготовить привязку телефона по QR-коду»." -ForegroundColor Green
 } else {
     Write-Host "Служба установлена. Запустить сейчас:  .\scripts\install-service.ps1 -Start" -ForegroundColor Cyan
     Write-Host "Проверить состояние: .\scripts\install-service.ps1 -Status" -ForegroundColor Cyan

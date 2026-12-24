@@ -253,7 +253,7 @@ async def test_full_stack_relay_agent_mobile(tmp_path, monkeypatch):
             await runtime.start()
             await wait_until(lambda: runtime.relay.connected, timeout=15, message="агент подключился к relay")
 
-            # ---- привязка iPhone по QR-фрагменту ----------------------------
+            # ---- привязка телефона по QR-фрагменту ----------------------------
             pairing = await runtime.prepare_pairing()
             assert pairing["ok"] is True and pairing["qrDataUrl"].startswith("data:image/png;base64,")
             fragment = pairing["url"].split("#pair=", 1)[1]

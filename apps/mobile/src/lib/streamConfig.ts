@@ -3,7 +3,7 @@
  *
  * Two profiles are selected automatically from the page origin:
  *  - LAN / direct relay (http://<ip>:8787, localhost, self-hosted HTTPS):
- *    60 FPS, 936×526 on an iPhone 13, q62 — the network is fast. Larger
+ *    60 FPS, 936×526 on a 390×844 phone viewport, q62 — the network is fast. Larger
  *    resolutions/quality were CPU-bound in capture/encode and made 60 FPS
  *    unstable, so the LAN request stays at 936×526 (a 2× zoom button is
  *    available in the UI for reading small text).
@@ -60,7 +60,7 @@ export function isTunnelOrigin(hostname: string): boolean {
 }
 
 /**
- * LAN resolution request: iPhone 13 (390×844, dpr 2) → 936×800 request
+ * LAN resolution request: phone viewport 390×844, dpr 2 → 936×800 request
  * (the agent keeps 16:9 → 936×526), small phones → at least 800 px wide.
  */
 export function streamDimensions(innerWidth: number, devicePixelRatio: number): StreamDimensions {
@@ -74,7 +74,7 @@ export function streamDimensions(innerWidth: number, devicePixelRatio: number): 
 
 /**
  * Full stream profile for the current page origin.
- *  - LAN/localhost: 60 FPS, 936×800 (16:9 → 936×526 on iPhone 13), q62.
+ *  - LAN/localhost: 60 FPS, 936×800 (16:9 → 936×526 on a 390×844 viewport), q62.
  *  - Cloudflare Quick Tunnel: 30 FPS, 936×600 (16:9 → 936×526), q56.
  */
 export function streamProfile(hostname: string, innerWidth: number, devicePixelRatio: number): StreamProfile {

@@ -147,9 +147,9 @@ def print_banner(panel_url: str, config: Any) -> None:
         "╰──────────────────────────────────────────────────────────────╯",
         f"  Локальная панель:  {panel_url}",
         f"  Relay (агент):     {relay_url}",
-        f"  Relay (iPhone):    {public_url}",
+        f"  Relay (телефон):   {public_url}",
         f"  Данные агента:     {getattr(config, 'data_dir', '')}",
-        "  Привязка iPhone:   откройте панель → «Подготовить привязку iPhone по QR-коду»",
+        "  Привязка телефона: откройте панель → «Подготовить привязку телефона по QR-коду»",
         "",
     ]
     try:

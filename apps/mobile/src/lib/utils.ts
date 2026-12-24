@@ -32,16 +32,8 @@ export function newRequestId(prefix = 'r'): string {
   return `${prefix}_${randomHex(10)}`;
 }
 
-/** True when running as an installed Home Screen app. */
-export function isStandalone(): boolean {
-  try {
-    if (typeof window === 'undefined') return false;
-    const nav = navigator as Navigator & { standalone?: boolean };
-    return window.matchMedia?.('(display-mode: standalone)').matches === true || nav.standalone === true;
-  } catch {
-    return false;
-  }
-}
+/** True when running as an installed app (iOS Home Screen / Android installed PWA). */
+export { isStandalone } from './platform';
 
 /** Synchronous-ish sleep (used only by tests/tooling). */
 export function sleep(ms: number): Promise<void> {

@@ -71,10 +71,10 @@ class TrayController:
                     phones, relay_ok = 0, False
                 if not relay_ok:
                     return "Relay: нет связи"
-                return f"iPhone в сети: {phones}" if phones else "iPhone не подключён"
+                return f"Телефонов в сети: {phones}" if phones else "Телефон не подключён"
 
             menu = pystray.Menu(
-                pystray.MenuItem("Открыть панель (привязка iPhone по QR)", on_open, default=True),
+                pystray.MenuItem("Открыть панель (привязка телефона по QR)", on_open, default=True),
                 pystray.MenuItem(status_text, None, enabled=False),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem(remote_text, on_toggle),

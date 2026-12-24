@@ -391,7 +391,7 @@ export function AITab({ active }: AITabProps) {
 
   const onKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-      // iPhone: Enter inserts a newline; hardware keyboards: Cmd/Ctrl+Enter sends.
+      // Mobile keyboards: Enter inserts a newline; hardware keyboards: Cmd/Ctrl+Enter sends.
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
         submit();

@@ -16,7 +16,7 @@ import {
 } from '../streamConfig';
 
 describe('stream request settings', () => {
-  it('LAN profile: 60 fps, quality 62 and 936×800 for the iPhone 13 viewport', () => {
+  it('LAN profile: 60 fps, quality 62 and 936×800 for a 390×844 viewport', () => {
     expect(STREAM_TARGET_FPS).toBe(60);
     expect(STREAM_QUALITY).toBeGreaterThanOrEqual(60);
     expect(STREAM_QUALITY).toBeLessThanOrEqual(64);
@@ -29,7 +29,7 @@ describe('stream request settings', () => {
     });
   });
 
-  it('computes the iPhone 13 LAN request size (936×800)', () => {
+  it('computes the 390×844 LAN request size (936×800)', () => {
     const dims = streamDimensions(390, 2);
     expect(dims).toEqual({ maxWidth: 936, maxHeight: 800 });
     expect(dims.maxWidth).toBeLessThanOrEqual(STREAM_MAX_WIDTH);

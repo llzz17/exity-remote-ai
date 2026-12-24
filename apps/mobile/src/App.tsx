@@ -12,8 +12,9 @@ import { DesktopTab } from './tabs/DesktopTab';
 import { FilesTab } from './tabs/FilesTab';
 
 /**
- * Keeps the app shell glued to the visual viewport so the iOS keyboard never
- * hides the AI composer or the virtual keyboard dock.
+ * Keeps the app shell glued to the visual viewport so the on-screen keyboard
+ * (iOS Safari, Chrome Android) never hides the AI composer or the virtual
+ * keyboard dock.
  */
 function useVisualViewport(): void {
   useEffect(() => {

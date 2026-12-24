@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  Download,
   FolderOpen,
   Loader2,
   MonitorSmartphone,
@@ -12,6 +13,8 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { extractPairingCode, parsePairingPayload, parsePairingInput, type PairingPayload } from '../lib/crypto';
+import { useInstallPrompt } from '../lib/installPrompt';
+import { installGuide, platform } from '../lib/platform';
 import { useExity } from '../state/ExityProvider';
 import { LogoMark } from '../components/Logo';
 import { ScannerModal } from './ScannerModal';
@@ -19,9 +22,9 @@ import { ScannerModal } from './ScannerModal';
 type Phase = 'idle' | 'claiming' | 'error';
 
 const BROKEN_LINK_MESSAGE =
-  'Ссылка привязки повреждена или устарела. Нажмите «Подготовить привязку iPhone по QR-коду» в панели агента на компьютере и отсканируйте новый код.';
+  'Ссылка привязки повреждена или устарела. Нажмите «Подготовить привязку телефона по QR-коду» в панели агента на компьютере и отсканируйте новый код.';
 const CAMERA_HTTPS_NOTE =
-  'Камера в браузере доступна только по HTTPS. Откройте ссылку из QR-кода в Safari или подключитесь по HTTPS.';
+  'Камера в браузере доступна только по HTTPS. Отсканируйте QR-код камерой телефона или Google Lens и откройте ссылку по HTTPS.';
 
 function cameraAvailable(): boolean {
   try {
@@ -37,11 +40,15 @@ function cameraAvailable(): boolean {
 
 /**
  * Onboarding / pairing screen.
- * - Opened via `<relay>/#pair=…` (iPhone Camera app → Safari): claims automatically.
- * - Without a hash (e.g. installed Home Screen app): in-app QR scanner.
+ * - Opened via `<relay>/#pair=…` (phone camera / QR scanner → browser): claims automatically.
+ * - Without a hash (e.g. installed app): in-app QR scanner.
+ * - The copy adapts to the platform (iOS Safari / Android Chrome / neutral).
  */
 export function PairingScreen() {
   const { state, pair } = useExity();
+  const plt = useMemo(() => platform(), []);
+  const guide = useMemo(() => installGuide(plt), [plt]);
+  const { canInstall, promptInstall } = useInstallPrompt();
   const [phase, setPhase] = useState<Phase>('idle');
   const [error, setError] = useState<string | null>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -133,7 +140,7 @@ export function PairingScreen() {
           </div>
           <div className="pairing-claim-title">
             <Loader2 size={20} className="spin" aria-hidden="true" />
-            Привязка iPhone…
+            Привязка телефона…
           </div>
           <p className="pairing-claim-sub">Проверяем код и устанавливаем защищённое соединение с компьютером.</p>
           <div className="pairing-steps" aria-hidden="true">
@@ -173,7 +180,7 @@ export function PairingScreen() {
             Ваш компьютер — <span className="lime">в кармане</span>
           </h1>
           <p className="pairing-subtitle">
-            Экран, управление, файлы и AI-ассистент на компьютере — в одном защищённом приложении для iPhone.
+            Экран, управление, файлы и AI-ассистент на компьютере — в одном защищённом приложении для вашего телефона.
           </p>
         </section>
 
@@ -194,6 +201,18 @@ export function PairingScreen() {
             <QrCode size={22} strokeWidth={2.4} aria-hidden="true" />
             Сканировать QR-код
           </button>
+          {canInstall ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-install"
+              onClick={() => {
+                void promptInstall();
+              }}
+            >
+              <Download size={19} strokeWidth={2.3} aria-hidden="true" />
+              Установить приложение
+            </button>
+          ) : null}
           {!supported ? (
             <div className="pairing-note pairing-note-warn">
               <WifiOff size={16} strokeWidth={2.2} aria-hidden="true" />
@@ -208,8 +227,7 @@ export function PairingScreen() {
               <Smartphone size={19} strokeWidth={2} aria-hidden="true" />
             </div>
             <p>
-              <strong>Если приложение уже на экране «Домой»</strong>, отсканируйте QR прямо здесь. QR действует 10
-              минут.
+              <strong>Если приложение уже установлено</strong>, отсканируйте QR прямо здесь. QR действует 10 минут.
             </p>
           </div>
           <div className="pairing-guide-item">
@@ -217,8 +235,7 @@ export function PairingScreen() {
               <QrCode size={19} strokeWidth={2} aria-hidden="true" />
             </div>
             <p>
-              <strong>Впервые?</strong> На iPhone наведите камеру на QR-код в панели агента на компьютере → откройте
-              ссылку → «Поделиться» → «На экран „Домой“».
+              <strong>{guide.title}</strong> {guide.text}
             </p>
           </div>
         </section>
@@ -244,8 +261,8 @@ export function PairingScreen() {
             <span>Сквозное шифрование AES-256-GCM. Ключ не покидает телефон и компьютер.</span>
           </div>
           <p className="pairing-https">
-            Установка на экран «Домой» и работа камеры доступны только при открытии по HTTPS. QR-код создаётся
-            кнопкой «Подготовить привязку iPhone по QR-коду» в панели агента на компьютере.
+            Установка приложения и работа камеры доступны только при открытии по HTTPS. QR-код создаётся кнопкой
+            «Подготовить привязку телефона по QR-коду» в панели агента на компьютере.
           </p>
         </footer>
       </div>

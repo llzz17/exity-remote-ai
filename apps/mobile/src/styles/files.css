@@ -793,6 +793,7 @@
 .file-preview-pre {
   margin: 0;
   padding: 12px;
+  max-height: 46vh;
   max-height: 46dvh;
   overflow: auto;
   -webkit-overflow-scrolling: touch;
@@ -814,6 +815,7 @@
   align-items: center;
   justify-content: center;
   min-height: 120px;
+  max-height: 46vh;
   max-height: 46dvh;
   padding: 10px;
   border-radius: 16px;
@@ -825,6 +827,7 @@
 .file-preview-img {
   display: block;
   max-width: 100%;
+  max-height: 43vh;
   max-height: 43dvh;
   object-fit: contain;
   border-radius: 10px;

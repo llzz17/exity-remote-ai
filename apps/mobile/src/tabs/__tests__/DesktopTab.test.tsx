@@ -40,7 +40,7 @@ describe('DesktopTab — stream lifecycle', () => {
     sendInputMock.mockClear();
     vi.useFakeTimers();
     vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
-    // iPhone 13 viewport: 390×844 at dpr 2 → 936×800 LAN request (jsdom hostname is localhost).
+    // 390×844 viewport at dpr 2 → 936×800 LAN request (jsdom hostname is localhost).
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
     Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 2 });
     localStorage.clear();

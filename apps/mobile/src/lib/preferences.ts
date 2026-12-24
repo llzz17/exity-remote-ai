@@ -1,7 +1,7 @@
 /**
  * User interface preferences persisted in `localStorage` (pure, testable helpers).
  * Missing, invalid or unavailable storage always falls back to safe defaults and
- * storage errors (Safari private mode, quota) never break the UI.
+ * storage errors (private/incognito mode, quota) never break the UI.
  */
 
 export const TOUCHPAD_SENSITIVITY_KEY = 'exity.touchpad.sensitivity';

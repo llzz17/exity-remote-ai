@@ -1,7 +1,8 @@
 {
+  "id": "/",
   "name": "EXITY Remote AI",
   "short_name": "EXITY",
-  "description": "Удалённое управление компьютером и AI-ассистент в вашем iPhone.",
+  "description": "Удалённое управление компьютером и AI-ассистент на вашем телефоне.",
   "lang": "ru",
   "dir": "ltr",
   "start_url": "/",
@@ -10,6 +11,7 @@
   "orientation": "any",
   "background_color": "#050607",
   "theme_color": "#050607",
+  "prefer_related_applications": false,
   "categories": ["productivity", "utilities"],
   "icons": [
     {
@@ -27,6 +29,12 @@
     {
       "src": "/icons/icon-maskable-512.png",
       "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icons/icon-maskable-192.png",
+      "sizes": "192x192",
       "type": "image/png",
       "purpose": "maskable"
     },

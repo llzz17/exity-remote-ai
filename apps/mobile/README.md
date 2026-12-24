@@ -1,6 +1,6 @@
 # EXITY Remote AI — мобильное PWA
 
-Основная цель — **iPhone Safari + приложение с экрана «Домой»** (standalone). Тёмный интерфейс на русском, три вкладки: **Desktop**, **AI Assistant**, **Files**.
+Основные цели — **iPhone (Safari)** и **Android (Chrome)** + приложение с экрана «Домой»/«Установить приложение» (standalone). Тёмный интерфейс на русском, три вкладки: **Desktop**, **AI Assistant**, **Files**.
 
 ## Команды
 
@@ -64,5 +64,5 @@ scripts/dev_mock_relay.py                dev-мок relay+агента (FastAPI+
 
 - `vite.config.ts`: `build.minify: 'terser'`, `build.target: 'esnext'` — обход блокировки временных файлов esbuild некоторыми антивирусами на Windows при `renderChunk`.
 - Сборка `dist/index.html` подключает `/assets/*`; `public/sw.js` кеширует оболочку (network-first для навигации, cache-first для `/assets/*`), `/api/*` и `/ws` не кешируются.
-- Камера и установка на экран «Домой» работают только по HTTPS (или `localhost`). В штатном режиме QR-код из локальной панели агента ведёт на HTTPS-адрес туннеля Cloudflare (`https://<random>.trycloudflare.com/#pair=…`), поэтому установка и встроенный сканер работают; если туннель недоступен, панель выдаёт LAN-адрес `http://<ip-пк>:8787/#pair=…` — тогда приложение открывается только как вкладка Safari.
+- Камера и установка приложения (iPhone: «На экран „Домой“», Android: «Установить приложение») работают только по HTTPS (или `localhost`). В штатном режиме QR-код из локальной панели агента ведёт на HTTPS-адрес туннеля Cloudflare (`https://<random>.trycloudflare.com/#pair=…`), поэтому установка и встроенный сканер работают; если туннель недоступен, панель выдаёт LAN-адрес `http://<ip-пк>:8787/#pair=…` — тогда приложение открывается только как вкладка Safari.
 - `npm run dev` (Vite) — только для разработки: service worker и камера требуют HTTPS или `localhost`, а привязка по QR в dev-режиме берётся с экрана PairingScreen или из мока. Для проверки «как на iPhone» собирайте `dist/` и открывайте его через relay (LAN или туннель).

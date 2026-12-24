@@ -1,10 +1,10 @@
-"""Публичный HTTPS-доступ к локальному relay через Cloudflare Quick Tunnel.
+"""Публ чный HTTPS-доступ к локальному relay через Cloudflare Quick Tunnel.
 
-Без VPS и без аккаунта Cloudflare: агент запускает ``cloudflared tunnel --url ...``
-как дочерний процесс, получает случайный адрес ``https://<...>.trycloudflare.com``
-и использует его для QR-привязки iPhone. Туннель — исходящее соединение с ПК,
-поэтому входящие порты на роутере открывать не нужно, а телефон может быть в
-любой сети. Если cloudflared недоступен, агент просто использует локальный адрес.
+Без VPS   без аккаунта Cloudflare: агент запускает ``cloudflared tunnel --url ...``
+как дочерн й процесс, получает случайный адрес ``https://<...>.trycloudflare.com``
+   спользует его для QR-пр вязк  iPhone. Туннель —  сходящее соед нен е с ПК,
+поэтому входящ е порты на роутере открывать не нужно, а телефон может быть в
+любой сет . Есл  cloudflared недоступен, агент просто  спользует локальный адрес.
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def cloudflared_binary_name() -> str:
 
 
 def find_cloudflared(explicit: str | None = None, roots: list[Path] | None = None) -> str | None:
-    """Найти cloudflared: явный путь → <root>/bin/cloudflared[.exe] → PATH → Program Files."""
+    """Найт  cloudflared: явный путь → <root>/bin/cloudflared[.exe] → PATH → Program Files."""
     roots = roots or []
     if explicit and explicit.strip():
         raw = explicit.strip()
@@ -72,8 +72,8 @@ def find_cloudflared(explicit: str | None = None, roots: list[Path] | None = Non
 def build_cloudflared_command(binary: str, target_url: str) -> list[str]:
     """Команда Quick Tunnel.
 
-    HTTP/2 принудительно (UDP/QUIC режется на части сетей), IPv4 — потому что
-    при сломанном/медленном IPv6 cloudflared теряет соединение с краем Cloudflare.
+    HTTP/2 пр нуд тельно (UDP/QUIC режется на част  сетей), IPv4 — потому что
+    пр  сломанном/медленном IPv6 cloudflared теряет соед нен е с краем Cloudflare.
     """
     return [
         binary,
@@ -89,7 +89,7 @@ def build_cloudflared_command(binary: str, target_url: str) -> list[str]:
 
 
 class CloudflaredTunnel:
-    """Управляет процессом cloudflared и его публичным URL с автоперезапуском."""
+    """Управляет процессом cloudflared   его публ чным URL с автоперезапуском."""
 
     def __init__(
         self,
@@ -138,7 +138,7 @@ class CloudflaredTunnel:
                     except RuntimeError:
                         pass
             except Exception:
-                logger.exception("Ошибка обработчика состояния туннеля")
+                logger.exception("Ош бка обработч ка состоян я туннеля")
 
     def _log(self, line: str) -> None:
         if self.log_path is None:
@@ -154,7 +154,7 @@ class CloudflaredTunnel:
         if self._command:
             return list(self._command)
         if not self.binary:
-            raise RuntimeError("Не найден cloudflared.exe (ожидается bin\\cloudflared.exe)")
+            raise RuntimeError("Не найден cloudflared.exe (ож дается bin\\cloudflared.exe)")
         return build_cloudflared_command(self.binary, self.target_url)
 
     async def start(self) -> None:
@@ -166,7 +166,7 @@ class CloudflaredTunnel:
         self._task = asyncio.create_task(self._run_forever(), name="exity-tunnel")
 
     async def wait_ready(self, timeout: float | None = None) -> str | None:
-        """Дождаться публичного URL (или вернуть None по таймауту/фатальной ошибке)."""
+        """Дождаться публ чного URL ( л  вернуть None по таймауту/фатальной ош бке)."""
         if self._task is None:
             return None
         loop = asyncio.get_running_loop()
@@ -193,7 +193,7 @@ class CloudflaredTunnel:
         except ProcessLookupError:
             return
         except Exception:
-            logger.debug("terminate() завершился ошибкой", exc_info=True)
+            logger.debug("terminate() заверш лся ош бкой", exc_info=True)
         try:
             await asyncio.wait_for(proc.wait(), timeout=3.0)
             return
@@ -204,14 +204,14 @@ class CloudflaredTunnel:
         except ProcessLookupError:
             return
         except Exception:
-            logger.debug("kill() завершился ошибкой", exc_info=True)
+            logger.debug("kill() заверш лся ош бкой", exc_info=True)
         try:
             await asyncio.wait_for(proc.wait(), timeout=2.0)
         except (asyncio.TimeoutError, ProcessLookupError):
             pass
 
     async def _sleep_or_stop(self, seconds: float) -> bool:
-        """Ждёт seconds; возвращает True, если пришла команда остановки."""
+        """Ждёт seconds; возвращает True, есл  пр шла команда остановк ."""
         if self._stop_event.is_set():
             return True
         try:
@@ -245,7 +245,7 @@ class CloudflaredTunnel:
                     )
                 except Exception as exc:
                     self._set_status(
-                        state="error", url=None, error=f"Не удалось запустить cloudflared: {exc}", pid=None
+                        state="error", url=None, error=f"Не удалось запуст ть cloudflared: {exc}", pid=None
                     )
                     if await self._sleep_or_stop(self._delay(attempt)):
                         break
@@ -275,7 +275,7 @@ class CloudflaredTunnel:
                     except asyncio.CancelledError:
                         raise
                     except Exception:
-                        logger.debug("Ошибка чтения вывода cloudflared", exc_info=True)
+                        logger.debug("Ош бка чтен я вывода cloudflared", exc_info=True)
 
                 reader = asyncio.create_task(_read(), name="exity-tunnel-reader")
                 proc_wait = asyncio.create_task(proc.wait(), name="exity-tunnel-wait")
@@ -290,7 +290,7 @@ class CloudflaredTunnel:
                         self._set_status(
                             state="error",
                             url=None,
-                            error="cloudflared не выдал публичный URL за отведённое время",
+                            error="cloudflared не выдал публ чный URL за отведённое время",
                             pid=proc.pid,
                         )
                         await self._terminate(proc)
@@ -299,7 +299,7 @@ class CloudflaredTunnel:
                         self._set_status(
                             state="error",
                             url=None,
-                            error=f"cloudflared завершился с кодом {code} до получения URL",
+                            error=f"cloudflared заверш лся с кодом {code} до получен я URL",
                             pid=None,
                         )
                     else:

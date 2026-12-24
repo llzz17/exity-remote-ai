@@ -20,6 +20,7 @@ import '@fontsource/jetbrains-mono/latin-600.css';
 
 import './styles/index.css';
 import App from './App';
+import { installPromptStore } from './lib/installPrompt';
 
 const container = document.getElementById('root');
 if (!container) {
@@ -27,6 +28,10 @@ if (!container) {
 }
 
 createRoot(container).render(<App />);
+
+// Attach before the first render so Chrome's deferred `beforeinstallprompt`
+// event (Android/desktop) is captured no matter which screen opens first.
+installPromptStore.attach();
 
 // App-shell service worker (production builds only).
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {

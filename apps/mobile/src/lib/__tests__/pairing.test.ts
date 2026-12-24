@@ -57,7 +57,8 @@ describe('claimPairing', () => {
     expect(error).toBeInstanceOf(PairingError);
     expect((error as PairingError).kind).toBe('expired');
     expect((error as PairingError).message).toBe(PAIRING_EXPIRED_MESSAGE);
-    expect(PAIRING_EXPIRED_MESSAGE).toContain('Подготовить привязку iPhone по QR-коду');
+    expect(PAIRING_EXPIRED_MESSAGE).toContain('Подготовить привязку телефона по QR-коду');
+    expect(PAIRING_EXPIRED_MESSAGE).not.toMatch(/iPhone|Safari/);
     expect(PAIRING_EXPIRED_MESSAGE).toContain('Срок действия кода истёк');
   });
 

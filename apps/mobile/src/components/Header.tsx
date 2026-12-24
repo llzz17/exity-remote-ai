@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   Activity,
   Bot,
+  Download,
   FolderOpen,
   Monitor,
   RefreshCw,
@@ -12,7 +13,8 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { useExity } from '../state/ExityProvider';
-import { isStandalone } from '../lib/utils';
+import { useInstallPrompt } from '../lib/installPrompt';
+import { isStandalone } from '../lib/platform';
 import { Logo } from './Logo';
 import { Modal } from './Modal';
 
@@ -78,6 +80,7 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
 
 function StatusSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { state, reconnect, unpair } = useExity();
+  const { canInstall, promptInstall } = useInstallPrompt();
   const [confirmUnpair, setConfirmUnpair] = useState(false);
 
   const connectionText =
@@ -168,11 +171,24 @@ function StatusSheet({ open, onClose }: { open: boolean; onClose: () => void }) 
               <span className="mono">{typeof location !== 'undefined' ? location.host : '—'}</span>
             </Row>
             <Row label="Режим">
-              <span>{standalone ? 'Приложение на экране «Домой»' : 'Вкладка браузера'}</span>
+              <span>{standalone ? 'Установленное приложение' : 'Вкладка браузера'}</span>
             </Row>
           </div>
 
           <div className="status-actions">
+            {canInstall ? (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  void promptInstall();
+                  closeAll();
+                }}
+              >
+                <Download size={17} strokeWidth={2.2} aria-hidden="true" />
+                Установить приложение
+              </button>
+            ) : null}
             <button
               type="button"
               className="btn btn-secondary"

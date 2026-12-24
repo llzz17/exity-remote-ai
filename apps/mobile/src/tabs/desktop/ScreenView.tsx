@@ -202,7 +202,7 @@ export const ScreenView = memo(function ScreenView({
     return () => window.clearInterval(timer);
   }, [live]);
 
-  /* ---- native non-passive touch handlers (block iOS scroll / pinch-zoom) ---- */
+  /* ---- native non-passive touch handlers (block mobile browser scroll / pinch-zoom) ---- */
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;

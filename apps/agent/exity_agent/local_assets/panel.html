@@ -30,14 +30,14 @@
     <div class="status-chips" id="status-chips">
       <span class="chip" id="chip-relay"><span class="dot"></span><span class="chip-label">Relay</span><span class="chip-value">…</span></span>
       <span class="chip" id="chip-remote"><span class="dot"></span><span class="chip-label">Доступ</span><span class="chip-value">…</span></span>
-      <span class="chip" id="chip-phone"><span class="dot"></span><span class="chip-label">iPhone</span><span class="chip-value">…</span></span>
+      <span class="chip" id="chip-phone"><span class="dot"></span><span class="chip-label">Телефон</span><span class="chip-value">…</span></span>
       <span class="chip" id="chip-ai"><span class="dot"></span><span class="chip-label">DeepSeek</span><span class="chip-value">…</span></span>
     </div>
   </header>
 
   <main class="layout">
     <section class="card hero-card">
-      <div class="eyebrow"><span class="dot dot-lime"></span>Подключение iPhone</div>
+      <div class="eyebrow"><span class="dot dot-lime"></span>Подключение телефона</div>
       <h1>Ваш компьютер —<br><span>в кармане.</span></h1>
       <p class="lead">Экран рабочего стола, тачпад, клавиатура, файлы и DeepSeek AI, который выполняет задачи прямо на этом ПК. Подключение идёт только исходящим защищённым каналом — компьютер не открывает порты в интернет.</p>
 
@@ -50,34 +50,34 @@
             <path d="M13.5 15h2v2h-2z"/>
           </svg>
         </span>
-        <span class="btn-text" id="pairing-button-text">Подготовить привязку iPhone по QR-коду</span>
+        <span class="btn-text" id="pairing-button-text">Подготовить привязку телефона по QR-коду</span>
         <span class="spinner hidden" id="pairing-spinner" aria-hidden="true"></span>
       </button>
 
       <div class="alert error hidden" id="pairing-error" role="alert"></div>
 
       <div class="pairing-empty" id="pairing-empty">
-        <div class="mini-step"><span class="num">01</span><div><strong>Наведите камеру iPhone</strong><p>QR-код откроет приложение EXITY в Safari и привяжет его автоматически.</p></div></div>
-        <div class="mini-step"><span class="num">02</span><div><strong>Установите на экран «Домой»</strong><p>«Поделиться» → «На экран „Домой“». В установленном приложении есть свой сканер QR.</p></div></div>
+        <div class="mini-step"><span class="num">01</span><div><strong>Наведите камеру телефона</strong><p>QR-код откроет EXITY в браузере (Safari на iPhone, Chrome на Android) и привяжет его автоматически.</p></div></div>
+        <div class="mini-step"><span class="num">02</span><div><strong>Установите приложение</strong><p>«Поделиться» → «На экран „Домой“». В установленном приложении есть свой сканер QR.</p></div></div>
         <div class="mini-step"><span class="num">03</span><div><strong>Управляйте всем с телефона</strong><p>Desktop, AI Assistant, Files — в премиальном тёмном интерфейсе.</p></div></div>
       </div>
 
       <div class="pairing-result hidden" id="pairing-result">
         <div class="qr-shell">
           <div class="qr-frame">
-            <img id="qr-image" alt="QR-код для привязки iPhone" width="300" height="300">
+            <img id="qr-image" alt="QR-код для привязки телефона" width="300" height="300">
           </div>
-          <div class="qr-caption"><span class="dot dot-lime pulse"></span>Отсканируйте камерой iPhone</div>
+          <div class="qr-caption"><span class="dot dot-lime pulse"></span>Отсканируйте камерой телефона</div>
         </div>
         <div class="pairing-info">
           <div class="pairing-head">
-            <div><strong>Привязка готова</strong><span class="pairing-sub">QR-код для iPhone</span></div>
+            <div><strong>Привязка готова</strong><span class="pairing-sub">QR-код для телефона</span></div>
             <div class="timer" id="pairing-timer" title="Осталось времени">10:00</div>
           </div>
           <ol class="steps">
-            <li>Откройте <strong>«Камеру»</strong> на iPhone и наведите на QR-код.</li>
-            <li>Нажмите на жёлтую ссылку — откроется <strong>Safari</strong> с приложением EXITY, привязка произойдёт сама.</li>
-            <li>В Safari: <strong>«Поделиться» → «На экран „Домой“»</strong>, чтобы установить приложение.</li>
+            <li>Откройте камеру телефона (iPhone — «Камера», Android — камера или Google Lens) и наведите на QR-код.</li>
+            <li>Нажмите на жёлтую ссылку — откроется браузер (Safari или Chrome) с приложением EXITY, привязка произойдёт сама.</li>
+            <li>Установка: iPhone — <strong>«Поделиться» → «На экран „Домой“»</strong>; Android — меню Chrome <strong>⋮ → «Установить приложение»</strong>.</li>
             <li>Если приложение уже установлено, откройте его и нажмите <strong>«Сканировать QR-код»</strong> — встроенная камера отсканирует этот же QR.</li>
           </ol>
           <div class="pairing-actions">
@@ -101,7 +101,7 @@
             <span class="switch-knob"></span>
           </button>
         </div>
-        <p class="muted" id="remote-description">Ввод, экран, файлы и AI доступны только с привязанного iPhone. Выключите переключатель, чтобы мгновенно заблокировать удалённое управление — включить его с телефона нельзя.</p>
+        <p class="muted" id="remote-description">Ввод, экран, файлы и AI доступны только с привязанного телефона. Выключите переключатель, чтобы мгновенно заблокировать удалённое управление — включить его с телефона нельзя.</p>
         <div class="stat-row">
           <div class="stat"><span class="stat-label">Телефоны в сети</span><span class="stat-value" id="phones-online">0</span></div>
           <div class="stat"><span class="stat-label">Relay</span><span class="stat-value small" id="relay-url">—</span></div>
@@ -118,7 +118,7 @@
           <p class="public-hint" id="tunnel-hint">Проверяю публичный доступ…</p>
         </div>
         <div class="card-actions">
-          <button type="button" class="btn btn-ghost danger-ghost" id="revoke-button">Отозвать доступ всех iPhone</button>
+          <button type="button" class="btn btn-ghost danger-ghost" id="revoke-button">Отозвать доступ всех телефонов</button>
         </div>
       </section>
 

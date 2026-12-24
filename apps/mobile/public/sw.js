@@ -6,7 +6,7 @@
  *     so a fresh deploy is picked up as soon as the network answers.
  *   - Navigations: network-first, falling back to the cached /index.html when offline.
  */
-const VERSION = 'exity-mobile-v1';
+const VERSION = 'exity-mobile-v2';
 const SHELL_CACHE = `${VERSION}-shell`;
 const ASSET_CACHE = `${VERSION}-assets`;
 
@@ -18,6 +18,7 @@ const SHELL_FILES = [
   '/apple-touch-icon.png',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
+  '/icons/icon-maskable-192.png',
   '/icons/icon-maskable-512.png',
 ];
 

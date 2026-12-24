@@ -102,7 +102,7 @@ let publicUrlValue = "";
     }
     let tunnelHint;
     if (tunnel.state === "running") {
-      tunnelHint = "Этот адрес открывает этот компьютер из любой сети по HTTPS. QR-код для iPhone использует его автоматически.";
+      tunnelHint = "Этот адрес открывает этот компьютер из любой сети по HTTPS. QR-код для телефона использует его автоматически.";
     } else if (tunnel.enabled && tunnel.state === "starting") {
       tunnelHint = "Запускаю защищённый туннель Cloudflare — через несколько секунд появится публичный HTTPS-адрес. QR-код можно готовить уже сейчас.";
     } else if (tunnel.enabled) {
@@ -112,7 +112,7 @@ let publicUrlValue = "";
     }
     $("tunnel-hint").textContent = tunnelHint;
     $("remote-description").textContent = remote
-      ? "Ввод, экран, файлы и AI доступны только с привязанного iPhone. Выключите переключатель, чтобы мгновенно заблокировать удалённое управление — включить его с телефона нельзя."
+      ? "Ввод, экран, файлы и AI доступны только с привязанного телефона. Выключите переключатель, чтобы мгновенно заблокировать удалённое управление — включить его с телефона нельзя."
       : "Удалённый доступ выключен: агент не передаёт экран и игнорирует ввод, файлы и команды AI. Включить доступ можно только здесь, на компьютере.";
 
     const badge = $("ai-badge");
@@ -174,7 +174,7 @@ let publicUrlValue = "";
     $("pairing-empty").classList.remove("hidden");
     $("pairing-spinner").classList.add("hidden");
     $("pairing-button").disabled = false;
-    $("pairing-button-text").textContent = "Подготовить привязку iPhone по QR-коду";
+    $("pairing-button-text").textContent = "Подготовить привязку телефона по QR-коду";
     if (timerHandle) { clearInterval(timerHandle); timerHandle = null; }
   }
 
@@ -217,13 +217,13 @@ let publicUrlValue = "";
       showPairing(data);
       $("pairing-spinner").classList.add("hidden");
       $("pairing-button").disabled = false;
-      $("pairing-button-text").textContent = "Подготовить привязку iPhone по QR-коду";
+      $("pairing-button-text").textContent = "Подготовить привязку телефона по QR-коду";
     } catch (err) {
       errorBox.textContent = err.message || "Не удалось подготовить привязку";
       errorBox.classList.remove("hidden");
       $("pairing-spinner").classList.add("hidden");
       $("pairing-button").disabled = false;
-      $("pairing-button-text").textContent = "Подготовить привязку iPhone по QR-коду";
+      $("pairing-button-text").textContent = "Подготовить привязку телефона по QR-коду";
     }
   }
 
@@ -291,9 +291,9 @@ let publicUrlValue = "";
     const now = Date.now();
     if (now > revokeArmedUntil) {
       revokeArmedUntil = now + 4500;
-      button.textContent = "Нажмите ещё раз, чтобы отозвать все iPhone";
+      button.textContent = "Нажмите ещё раз, чтобы отозвать все телефоны";
       setTimeout(() => {
-        if (Date.now() >= revokeArmedUntil) button.textContent = "Отозвать доступ всех iPhone";
+        if (Date.now() >= revokeArmedUntil) button.textContent = "Отозвать доступ всех телефонов";
       }, 4600);
       return;
     }
@@ -308,7 +308,7 @@ let publicUrlValue = "";
       toast(err.message || "Не удалось отозвать доступ", "error");
     } finally {
       button.disabled = false;
-      button.textContent = "Отозвать доступ всех iPhone";
+      button.textContent = "Отозвать доступ всех телефонов";
     }
   }
 

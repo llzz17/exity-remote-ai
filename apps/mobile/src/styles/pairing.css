@@ -7,7 +7,7 @@
   left: 0;
   right: 0;
   top: var(--vv-top, 0px);
-  height: var(--app-height, 100dvh);
+  height: var(--app-height, 100vh);
   overflow-y: auto;
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
@@ -162,6 +162,18 @@
   font-size: 16.5px;
   letter-spacing: 0.005em;
   gap: 10px;
+}
+
+.btn-install {
+  width: 100%;
+  min-height: 52px;
+  border-radius: 18px;
+  font-size: 15px;
+  gap: 9px;
+}
+
+.btn-install svg {
+  color: var(--lime);
 }
 
 .pairing-note {
@@ -594,6 +606,13 @@
   line-height: 1.5;
   color: var(--text-soft);
   margin: 0;
+}
+
+.scanner-error-alt {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
 }
 
 .scanner-error-actions {

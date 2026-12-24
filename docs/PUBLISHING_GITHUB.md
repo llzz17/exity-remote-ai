@@ -58,7 +58,7 @@ git log -1 --format="%an <%ae>"
 ## 3. Создание пустого репозитория на GitHub
 
 1. Откройте [github.com/new](https://github.com/new).
-2. **Repository name:** `exity-remote-ai`. **Description:** например «Remote control for a Windows PC from iPhone + DeepSeek AI that runs tasks on the PC».
+2. **Repository name:** `exity-remote-ai`. **Description:** например «Remote control for a Windows PC from iPhone or Android + DeepSeek AI that runs tasks on the PC».
 3. Выберите **Public** (или Private, если пока не готовы публиковать; CI и Security-функции доступны и там, но secret scanning/push protection для приватных — по тарифу).
 4. **Не добавляйте** README, `.gitignore` и лицензию: они уже есть в репозитории, иначе истории разойдутся и первый push будет отклонён.
 5. Нажмите **Create repository** и скопируйте адрес вида `https://github.com/<user>/exity-remote-ai.git`.
@@ -87,7 +87,7 @@ git push -u origin main
 winget install --id GitHub.cli
 gh auth login                 # GitHub.com → HTTPS → Login with a web browser
 gh repo create exity-remote-ai --public --source . --remote origin --push `
-  --description "Remote control for a Windows PC from iPhone + DeepSeek AI"
+  --description "Remote control for a Windows PC from iPhone or Android + DeepSeek AI"
 ```
 
 `gh repo create` создаст репозиторий, добавит `origin` и отправит текущую ветку (убедитесь, что вы на `main`). Если репозиторий уже создан вручную, хватает `git push -u origin main`.
@@ -104,7 +104,7 @@ gh repo create exity-remote-ai --public --source . --remote origin --push `
 - **Actions:** вкладка **Actions** → убедитесь, что workflow **CI** выполняется. Jobs: `mobile` (Node 22: typecheck, test, build), `relay` (Python 3.12: pytest), `agent-unit` (Windows, Python 3.12: не-десктопные тесты агента, включая `test_tunnel.py`). Секреты для CI не нужны — workflow использует `permissions: contents: read` и не обращается к DeepSeek/Cloudflare. Если job упал, откройте лог шага.
 - **Settings → Actions → General → Workflow permissions:** достаточно **Read repository contents** (workflow и так запрашивает только `contents: read`).
 - **Ветка `main` (рекомендуется):** Settings → Branches → Add branch protection rule: требовать PR и успешные проверки `mobile`, `relay`, `agent-unit` перед merge. Для личного репозитория можно ограничиться обязательным CI.
-- **Topics** (на главной странице репозитория): `windows`, `remote-desktop`, `iphone`, `pwa`, `deepseek`, `cloudflare-tunnel`, `fastapi`, `react`, `self-hosted`.
+- **Topics** (на главной странице репозитория): `windows`, `remote-desktop`, `iphone`, `android`, `pwa`, `deepseek`, `cloudflare-tunnel`, `fastapi`, `react`, `self-hosted`.
 
 ## 6. Релиз 1.0.0
 
@@ -142,7 +142,7 @@ git push
 - скриншоты реального рабочего стола с личными данными, имена пользователей, пути вида `C:\Users\<реальное имя>`, IP-адреса ваших машин и серверов;
 - `.env` с реальными значениями (шаблон `deploy/.env.example` — можно).
 
-**Если секрет всё же попал в коммит:** сначала отзовите его (перевыпустите ключ DeepSeek; отзовите телефоны в локальной панели; при необходимости удалите `%APPDATA%\ExityRemoteAI\config.json` и привяжите iPhone заново), затем вычистите историю (`git filter-repo`, интерактивный rebase) и сделайте force-push **до** того, как репозиторий стал публичным/его кто-то склонировал. Если репозиторий уже публичный — после отзыва секрета обратитесь в поддержку GitHub для очистки кэша/форков; помните, что копии могли остаться у других.
+**Если секрет всё же попал в коммит:** сначала отзовите его (перевыпустите ключ DeepSeek; отзовите телефоны в локальной панели; при необходимости удалите `%APPDATA%\ExityRemoteAI\config.json` и привяжите телефон заново), затем вычистите историю (`git filter-repo`, интерактивный rebase) и сделайте force-push **до** того, как репозиторий стал публичным/его кто-то склонировал. Если репозиторий уже публичный — после отзыва секрета обратитесь в поддержку GitHub для очистки кэша/форков; помните, что копии могли остаться у других.
 
 ## 9. Если первый коммит сделан с нейтральным автором
 

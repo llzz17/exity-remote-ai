@@ -19,7 +19,7 @@
 
 Ограничения: `deviceId` 8–64 символа `[A-Za-z0-9_-]`, `token`/`phoneToken` 16–256 символов `[A-Za-z0-9_-]`, `name` до 64 символов, `pairId` 8–64 символа `[A-Za-z0-9_-]`, `proof` 16–128 символов `[A-Za-z0-9_-]`. Ошибки: `{ok:false, error:"<код>", message?:"<текст>"}`.
 
-Привязка действует до `expiresAt` и допускает несколько claim (для установки PWA на iOS) — каждый claim создаёт новый `phoneToken`. После `expiresAt` claim возвращает 404. `DELETE .../phones` отзывает все токены телефонов устройства и принудительно закрывает их WebSocket-сессии.
+Привязка действует до `expiresAt` и допускает несколько claim (для установки PWA на iOS и Android) — каждый claim создаёт новый `phoneToken`. После `expiresAt` claim возвращает 404. `DELETE .../phones` отзывает все токены телефонов устройства и принудительно закрывает их WebSocket-сессии.
 
 ## 2. WebSocket relay
 
@@ -87,7 +87,7 @@ Relay не знает E2E-ключей и не может расшифроват
 |---|---|---|
 | mobile → agent | `client_hello` | `{t, protocol:1, client?:string}` |
 | agent → mobile | `hello` | `{t:"hello", protocol:1, deviceId, deviceName, version, os, screen:{width,height}, remoteEnabled:boolean, ai:{configured:boolean, model:string, workspace:string}, stream:{active:boolean}}` |
-| agent → mobile | `status` | `{t:"status", remoteEnabled, screen:{width,height}, ai:{configured, model, busy}, stream:{active:boolean, fps?:number, requestedFps?:number, width?:number, height?:number, quality?:number}}` |
+| agent → mobile | `status` | `{t:"status", remoteEnabled, screen:{width,height}, ai:{configured, model, busy}, stream:{active:boolean, fps?:number, requestedFps?:number, width?:number, height?:number, quality?:number, requestedQuality?:number}}` |
 | mobile → agent | `ping` | `{t:"ping", ts}` |
 | agent → mobile | `pong` | `{t:"pong", ts, serverTs}` |
 | agent → mobile | `error` | `{t:"error", requestId?, code, message}` |
@@ -98,15 +98,17 @@ Relay не знает E2E-ключей и не может расшифроват
 
 mobile → agent:
 
-- `stream_start`: `{t, requestId?, maxWidth:number, maxHeight:number, quality?:number, maxFps?:number}`. Агент ограничивает: ширина 320–1920, высота 240–1200, quality 40–85 (по умолчанию 58; JPEG-энкодер принимает 30–85), maxFps 1–60 (по умолчанию 14). Мобильный клиент запрашивает поток примерно до 1400×790 (maxWidth до 1600, maxHeight 1000) с качеством ~74–76 и целевым FPS до 60 (в локальной сети; через Quick Tunnel FPS адаптивный).
+- `stream_start`: `{t, requestId?, maxWidth:number, maxHeight:number, quality?:number, maxFps?:number}`. Агент ограничивает: ширина 320–1920, высота 240–1200, quality 40–85 (по умолчанию 58; JPEG-энкодер принимает 30–85), maxFps 1–60 (по умолчанию 14). Новый `stream_start` сбрасывает адаптацию: эффективные `fps`/`quality` снова равны запрошенным, серии «плохо/хорошо» обнуляются. Мобильный клиент выбирает профиль по адресу страницы: LAN/localhost — `maxFps: 60`, `quality: 62` (936×526 на iPhone 13); `*.trycloudflare.com` — `maxFps: 30`, `quality: 56` (936×526; бесплатный Quick Tunnel ~1,3 МБ/с).
 - `stream_stop`: `{t}`.
 - `stream_feedback`: `{t, recvFps:number, rttMs?:number, targetFps?:number}` примерно раз в секунду.
 
 Адаптация потока по `stream_feedback`:
 
-- **FPS:** эффективный целевой FPS снижается по лестнице 60 → 50 → 40 → 30 → 24 → 15 (не выше запрошенного `maxFps`). В `status.stream` поле `fps` — эффективный целевой FPS, `requestedFps` — запрошенный клиентом, `width`/`height` — запрошенные размеры, `quality` — эффективное качество.
-- **Качество JPEG:** база — запрошенное качество (до 85), шаг вниз 5, шаг вверх 3, нижний пол 40.
-- **Когда меняется:** снижение — после 2 подряд «плохих» отзывов (`recvFps < 0.55 × эффективный FPS` или `rttMs > 300`), повышение — после 4 подряд «хороших» (`recvFps ≥ 0.8 × эффективный FPS` и `rttMs < 160`), не чаще раза в ~2.5–3 с.
+- **Профили.** «Лёгкий» — запрошенный `maxFps ≤ 30` (туннель: 30 FPS, 936×526, q56): эффективный FPS **не меняется вообще** (остаётся ровно запрошенным), адаптируется только качество JPEG (40 … запрошенное; у туннеля 56→51→46→41→40 и обратно к 56). LAN/localhost — запрошенный `maxFps > 30` (60 FPS, 936×526, q62): эффективный FPS идёт по лестнице 60→50→40→30 (пол 30; ступени 24/15 убраны) и восстанавливается обратно к запрошенному. Для запрошенных 45/55: 45→40→30, 55→50→40→30.
+- **Пороги.** «Плохо» — `recvFps < 0.7 × эффективный FPS`; либо `rttMs > 1200` вместе с `recvFps < 0.9 × эффективный FPS`. Джиттер RTT туннеля (250–350 мс) сам по себе причиной снижения не является. «Хорошо» — `recvFps ≥ 0.9 × эффективный FPS` и `rttMs < 800` (если RTT не передан — достаточно `recvFps`). Промежуточные значения (0.7–0.9) и отзывы без `recvFps` — нейтральные: настройки не меняются, серии сбрасываются.
+- **Снижение.** 2 «плохих» подряд и не чаще раза в 2.5 с → качество JPEG −5 (пол 40). Пока качество выше 40, FPS не трогается; когда качество уже на полу, для LAN-профиля эффективный FPS идёт на ступень вниз (60→50→40→30), для лёгкого профиля FPS не меняется.
+- **Восстановление.** 4 «хороших» подряд, не менее 4 с непрерывно хорошего приёма и не чаще раза в 3 с с последнего изменения → качество JPEG +3 (до запрошенного); для LAN одновременно эффективный FPS на ступень вверх к запрошенному. Любой плохой или нейтральный отзыв сбрасывает серию «хорошо».
+- **`status.stream`:** `fps` — эффективный целевой FPS (у туннеля всегда 30), `quality` — эффективное качество, `requestedFps`/`requestedQuality` — запрошенные клиентом, `width`/`height` — запрошенные размеры.
 - **Watchdog:** если поток активен, но кадров нет дольше 3 с, агент перезапускает захват (не чаще раза в 3 с). Если кадры не приходят на телефон, мобильный клиент сам повторяет `stream_start` (примерно через 4.5 с без кадров, не чаще раза в 4 с).
 
 agent → mobile (бинарные кадры, plaintext header):
@@ -215,13 +217,13 @@ agent → mobile:
 |---|---|---|---|
 | GET | `/` | — | HTML-панель (при неверном токене 401) |
 | GET | `/api/state` | — | `{deviceId, deviceName, remoteEnabled, relay:{url, httpUrl, publicUrl, connected, lastError}, publicUrl, tunnel:{enabled, state, url, error}, phonesOnline, ai:{configured, model, workspace}, pairing:{active, expiresAt?, url?}, version}` |
-| POST | `/api/pairing/start` | `{}` | `{ok:true, url, qrDataUrl, expiresAt, warning?, code?}` или `{ok:false, error}`; создаёт привязку на relay и QR для iPhone |
+| POST | `/api/pairing/start` | `{}` | `{ok:true, url, qrDataUrl, expiresAt, warning?, code?}` или `{ok:false, error}`; создаёт привязку на relay и QR для телефона |
 | POST | `/api/settings` | `{deepseekApiKey?, deepseekModel?, workspaceDir?, remoteEnabled?}` | `{ok:true, ai?:{configured, model}}`; пустой `deepseekApiKey` не затирает сохранённый |
 | POST | `/api/remote/toggle` | `{enabled:boolean}` | `{ok:true, remoteEnabled}` |
 | POST | `/api/phones/revoke` | `{}` | `{ok:true, revoked}` |
 | GET | `/api/audit?limit=50` | — | `{ok:true, entries:[…]}` |
 
-Кнопка подготовки привязки в локальной панели называется **«Подготовить привязку iPhone по QR-коду»**.
+Кнопка подготовки привязки в локальной панели называется **«Подготовить привязку телефона по QR-коду»** (в старых версиях — «…iPhone по QR-коду»).
 
 Поля публичного доступа:
 

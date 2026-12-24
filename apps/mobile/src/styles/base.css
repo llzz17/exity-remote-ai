@@ -41,12 +41,20 @@
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
 
-  --app-height: 100dvh;
+  /* 100vh fallback first (older Chrome/WebView); JS overwrites --app-height with
+     the visual viewport height, and 100dvh is used when supported. */
+  --app-height: 100vh;
   --vv-top: 0px;
   --kb: 0px;
   --spring: cubic-bezier(0.22, 1, 0.36, 1);
 
   color-scheme: dark;
+}
+
+@supports (height: 100dvh) {
+  :root {
+    --app-height: 100dvh;
+  }
 }
 
 *,
@@ -986,6 +994,7 @@ img {
 .approval-detail {
   margin: 0;
   padding: 12px 13px;
+  max-height: 30vh;
   max-height: 30dvh;
   overflow: auto;
   border-radius: 16px;

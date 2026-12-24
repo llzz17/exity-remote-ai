@@ -76,7 +76,7 @@ export function loadCreds(storage: Storage | null = defaultStorage()): StoredCre
 export function saveCreds(creds: StoredCreds, storage: Storage | null = defaultStorage()): void {
   const clean = validateCreds(creds);
   if (!clean) throw new CredentialsStorageError('Некорректные данные привязки.');
-  if (!storage) throw new CredentialsStorageError('Хранилище устройства недоступно. Закройте приватный режим Safari и повторите.');
+  if (!storage) throw new CredentialsStorageError('Хранилище устройства недоступно. Закройте режим инкогнито в браузере и повторите.');
   try {
     storage.setItem(CREDS_KEY, JSON.stringify(clean));
   } catch (error) {

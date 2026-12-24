@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type CompositionEvent as ReactCompositionEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type SyntheticEvent,
@@ -40,8 +41,8 @@ const SPECIAL_KEYS: { name: string; label: string; wide?: boolean }[] = [
 
 /**
  * Persistent virtual mouse dock (LMB / keyboard / RMB) with an expandable
- * keyboard panel: a visible text field (keeps the iOS keyboard up) and a
- * horizontally scrollable row of special keys.
+ * keyboard panel: a visible text field (keeps the mobile keyboard up on both
+ * iOS Safari and Chrome Android) and a horizontally scrollable row of special keys.
  */
 export const ControlDock = memo(function ControlDock({
   enabled,
@@ -57,11 +58,13 @@ export const ControlDock = memo(function ControlDock({
   const keyboardOpenRef = useRef(keyboardOpen);
   keyboardOpenRef.current = keyboardOpen;
   const lastValueRef = useRef('');
+  /** True while an IME (Android Gboard / iOS predictive input) is composing a word. */
+  const composingRef = useRef(false);
 
   const [pressed, setPressed] = useState<'left' | 'right' | null>(null);
   const pressedRef = useRef<'left' | 'right' | null>(null);
 
-  /* focus the field right after it mounts (inside the tap gesture, so iOS shows the keyboard) */
+  /* focus the field right after it mounts (inside the tap gesture, so mobile browsers show the keyboard) */
   useLayoutEffect(() => {
     if (!keyboardOpen) return;
     const el = inputRef.current;
@@ -130,7 +133,7 @@ export const ControlDock = memo(function ControlDock({
     }
   }, [onKeyboardOpenChange]);
 
-  /** Keep the text field focused while tapping dock buttons (iOS would otherwise hide the keyboard). */
+  /** Keep the text field focused while tapping dock buttons (mobile browsers would otherwise hide the keyboard). */
   const keepFocus = useCallback((event: SyntheticEvent) => {
     if (keyboardOpenRef.current) event.preventDefault();
   }, []);
@@ -140,8 +143,8 @@ export const ControlDock = memo(function ControlDock({
     sendRef.current({ kind: 'key', name });
   }, []);
 
-  const onInputChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
-    const el = event.currentTarget;
+  /** Turns one field value change into PC commands and clears the field. */
+  const processValue = useCallback((el: HTMLInputElement) => {
     const next = el.value;
     const previous = lastValueRef.current;
     // Reset immediately so the field always stays empty: every keystroke becomes one command.
@@ -168,6 +171,30 @@ export const ControlDock = memo(function ControlDock({
     }
   }, []);
 
+  const onInputChange = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      const native = event.nativeEvent as InputEvent | undefined;
+      // Android (Gboard) and iOS predictive input commit words through IME
+      // composition. Keep the composing text in the field until compositionend —
+      // clearing it mid-composition drops or duplicates the word.
+      if (composingRef.current || native?.isComposing === true) return;
+      processValue(event.currentTarget);
+    },
+    [processValue],
+  );
+
+  const onCompositionStart = useCallback(() => {
+    composingRef.current = true;
+  }, []);
+
+  const onCompositionEnd = useCallback(
+    (event: ReactCompositionEvent<HTMLInputElement>) => {
+      composingRef.current = false;
+      processValue(event.currentTarget);
+    },
+    [processValue],
+  );
+
   const onInputKeyDown = useCallback((event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'Enter') {
       event.preventDefault();
@@ -183,7 +210,10 @@ export const ControlDock = memo(function ControlDock({
     }
   }, []);
 
-  /* Backstop for iOS: when the field is empty, Backspace / line breaks must not be swallowed. */
+  /* Backstop for mobile keyboards (iOS + Android): when the field is empty,
+     Backspace / line breaks must not be swallowed. Chrome Android reports those
+     via beforeinput (inputType deleteContentBackward / insertLineBreak) even when
+     keydown carries no useful key. */
   useEffect(() => {
     const el = inputRef.current;
     if (!keyboardOpen || !el) return;
@@ -224,6 +254,8 @@ export const ControlDock = memo(function ControlDock({
                 autoCapitalize="sentences"
                 spellCheck={false}
                 onChange={onInputChange}
+                onCompositionStart={onCompositionStart}
+                onCompositionEnd={onCompositionEnd}
                 onKeyDown={onInputKeyDown}
                 onContextMenu={(event) => event.preventDefault()}
               />

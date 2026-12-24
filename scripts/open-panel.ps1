@@ -28,7 +28,7 @@ $url = "http://127.0.0.1:$port/?token=$token"
 $alive = $false
 try {
     $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
-    if ($r.StatusCode -eq 200 -and $r.Content -match "Подготовить привязку iPhone") { $alive = $true }
+    if ($r.StatusCode -eq 200 -and $r.Content -match "Подготовить привязку телефона") { $alive = $true }
 } catch { $alive = $false }
 
 if (-not $alive) {
@@ -40,4 +40,4 @@ if (-not $alive) {
 Write-Host "Локальная панель агента: http://127.0.0.1:$port/ (токен подставлен в ссылку)" -ForegroundColor Green
 if ($PrintOnly) { Write-Output $url; exit 0 }
 Start-Process $url
-Write-Host "Панель открыта в браузере. Нажмите на ней «Подготовить привязку iPhone по QR-коду»." -ForegroundColor Green
+Write-Host "Панель открыта в браузере. Нажмите на ней «Подготовить привязку телефона по QR-коду»." -ForegroundColor Green

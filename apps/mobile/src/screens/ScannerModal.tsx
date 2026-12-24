@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import jsQR from 'jsqr';
 import { CameraOff, Loader2, RefreshCw, ScanLine, X } from 'lucide-react';
+import { platform, type Platform } from '../lib/platform';
 
 interface ScannerModalProps {
   open: boolean;
@@ -12,22 +13,28 @@ interface ScannerModalProps {
 
 type ScanStatus = 'starting' | 'scanning' | 'error';
 
-function cameraErrorMessage(error: unknown): string {
+function cameraErrorMessage(error: unknown, plt: Platform = platform()): string {
   const name = error instanceof Error ? error.name : '';
   switch (name) {
     case 'NotAllowedError':
     case 'PermissionDeniedError':
     case 'SecurityError':
-      return 'Нет доступа к камере. Разрешите доступ в Настройках Safari (или в Настройках iOS → EXITY → Камера) и попробуйте снова.';
+      if (plt === 'ios') {
+        return 'Нет доступа к камере. Разрешите камеру в «Настройках iOS → EXITY → Камера» (или в Safari: «аа» → «Настройки сайта» → «Камера») и попробуйте снова. Можно отсканировать QR-код камерой телефона и открыть ссылку.';
+      }
+      if (plt === 'android') {
+        return 'Нет доступа к камере. Разрешите камеру для этого сайта в Chrome (значок слева от адреса → «Разрешения» → «Камера») или в «Настройках Android → Приложения → Chrome → Разрешения → Камера» и попробуйте снова. Можно отсканировать QR-код камерой телефона или Google Lens и открыть ссылку.';
+      }
+      return 'Нет доступа к камере. Разрешите доступ к камере в настройках браузера и попробуйте снова. Можно отсканировать QR-код камерой телефона и открыть ссылку.';
     case 'NotFoundError':
     case 'DevicesNotFoundError':
     case 'OverconstrainedError':
-      return 'Камера не найдена на этом устройстве.';
+      return 'Камера не найдена на этом устройстве. Отсканируйте QR-код камерой другого телефона или Google Lens и откройте ссылку.';
     case 'NotReadableError':
     case 'TrackStartError':
       return 'Камера сейчас занята другим приложением. Закройте его и попробуйте снова.';
     default:
-      return 'Не удалось включить камеру. Попробуйте ещё раз или откройте ссылку из QR-кода в Safari.';
+      return 'Не удалось включить камеру. Попробуйте ещё раз или отсканируйте QR-код камерой телефона / Google Lens и откройте ссылку в браузере.';
   }
 }
 
@@ -36,8 +43,9 @@ const STARTUP_RETRY_MS = 180;
 const MAX_VIDEO_SIDE = 720;
 
 /**
- * Full-screen in-app QR scanner (jsQR + getUserMedia). Works in iOS standalone
- * mode when served over HTTPS. Always releases the camera on close/unmount.
+ * Full-screen in-app QR scanner (jsQR + getUserMedia). Works in Chrome Android
+ * (installed PWA or tab) and in iOS standalone mode when served over HTTPS.
+ * Always releases the camera on close/unmount.
  */
 export function ScannerModal({ open, onClose, onDetected }: ScannerModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -154,7 +162,7 @@ export function ScannerModal({ open, onClose, onDetected }: ScannerModalProps) {
           try {
             await video.play();
           } catch {
-            /* iOS may still start playback once the element is visible */
+            /* some mobile browsers still start playback once the element is visible */
           }
         }
         if (cancelled) return;
@@ -164,7 +172,9 @@ export function ScannerModal({ open, onClose, onDetected }: ScannerModalProps) {
         if (cancelled) return;
         const name = err instanceof Error ? err.name : '';
         if (name === 'NotSupportedError') {
-          setError('Камера в браузере доступна только по HTTPS. Откройте ссылку из QR-кода в Safari или подключитесь по HTTPS.');
+          setError(
+            'Камера в браузере доступна только по HTTPS. Отсканируйте QR-код камерой телефона или Google Lens и откройте ссылку по HTTPS или с защищённого адреса.',
+          );
         } else {
           setError(cameraErrorMessage(err));
         }
@@ -241,6 +251,9 @@ export function ScannerModal({ open, onClose, onDetected }: ScannerModalProps) {
             <CameraOff size={30} strokeWidth={1.9} aria-hidden="true" />
           </div>
           <p className="scanner-error-text">{error}</p>
+          <p className="scanner-error-alt">
+            Можно отсканировать QR-код камерой телефона или Google Lens — откроется та же ссылка.
+          </p>
           <div className="scanner-error-actions">
             <button type="button" className="btn btn-secondary" onClick={retry}>
               <RefreshCw size={17} strokeWidth={2.2} aria-hidden="true" />

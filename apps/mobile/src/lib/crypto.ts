@@ -3,7 +3,7 @@
  *
  * AES-256-GCM, 12-byte nonce, 16-byte tag appended to the ciphertext.
  * WebCrypto is used when `crypto.subtle` exists (HTTPS / localhost); on
- * plain-HTTP LAN origins (iPhone Safari without HTTPS) we transparently
+ * plain-HTTP LAN origins (mobile Safari/Chrome without HTTPS) we transparently
  * fall back to @noble/ciphers, which is pure JS and produces byte-identical
  * output. SHA-256 always goes through @noble/hashes for the same reason.
  */

@@ -38,22 +38,25 @@ except Exception:  # pragma: no cover
 MIN_STREAM_QUALITY = 40
 MAX_STREAM_QUALITY = 85
 MAX_STREAM_FPS = 60.0
-# Лестница эффективного FPS для адаптации: вниз по ступеням при плохом канале,
-# вверх — к запрошенному клиентом значению.
-STREAM_FPS_LADDER = (60.0, 50.0, 40.0, 30.0, 24.0, 15.0)
-STREAM_MIN_EFFECTIVE_FPS = 15.0
+# Лестница эффективного FPS для адаптации LAN-профиля: вниз по ступеням при
+# плохом канале, вверх — к запрошенному клиентом значению. Ниже 30 FPS не
+# опускаемся (24/15 убраны), а для «лёгких» запросов (<= 30, туннель) FPS
+# вообще не адаптируется — см. STREAM_LIGHT_PROFILE_MAX_FPS.
+STREAM_FPS_LADDER = (60.0, 50.0, 40.0, 30.0)
+STREAM_MIN_EFFECTIVE_FPS = 30.0
+STREAM_LIGHT_PROFILE_MAX_FPS = 30.0
 STREAM_QUALITY_DOWN_STEP = 5
 STREAM_QUALITY_UP_STEP = 3
-# «Плохо» — приём ниже 80% от эффективной цели (46 из 60 — уже плохо:
-# сначала снижаем качество, чтобы поднять фактический FPS, а не режем FPS).
-STREAM_FPS_BAD_RATIO = 0.8
-# «Совсем провальный» приём — FPS снижается сразу, даже если качество не на полу.
-STREAM_FPS_CRITICAL_RATIO = 0.4
-# «Хорошо» — не ниже 90% от цели и RTT < 180 мс (туннель с RTT ~247 мс не
-# поднимает качество обратно, чтобы не было качелей).
+# «Плохо» — приём ниже 70% от эффективной цели (джиттер 25–30 из 30 и 50–60
+# из 60 — это норма, а не повод резать качество/FPS).
+STREAM_FPS_BAD_RATIO = 0.7
+# «Хорошо» — не ниже 90% от цели. RTT туннеля ~250 мс — норма, поэтому порог
+# мягкий (800 мс): на туннеле качество восстанавливается, как и на LAN.
 STREAM_FPS_GOOD_RATIO = 0.9
-STREAM_RTT_BAD_MS = 300.0
-STREAM_RTT_GOOD_MS = 180.0
+STREAM_RTT_GOOD_MS = 800.0
+# RTT сам по себе (даже джиттер туннеля 250–350 мс) не причина снижения;
+# учитываем только совсем экстремальный RTT и только вместе с просевшим recv.
+STREAM_RTT_EXTREME_MS = 1200.0
 STREAM_BAD_STREAK_TO_DOWNGRADE = 2
 STREAM_GOOD_STREAK_TO_UPGRADE = 4
 # Минимальный интервал между любыми изменениями настроек потока (против качелей).
@@ -700,17 +703,24 @@ class AgentRuntime:
     def _handle_stream_feedback(self, msg: dict[str, Any]) -> None:
         """Адаптация потока по фидбэку телефона (recvFps/rttMs).
 
-        Приоритет «качество → FPS»: при устойчиво плохом приёме
-        (STREAM_BAD_STREAK_TO_DOWNGRADE фидбэков подряд, где
-        recvFps < 0.8·effective или rtt > 300 мс) сначала снижаем качество
-        (−5…−6), чтобы поднять фактический FPS; и только когда качество уже
-        на полу MIN_STREAM_QUALITY или приём совсем провальный
-        (recvFps < 0.4·effective) — снижаем эффективный FPS по лестнице.
-        Повышение — только после STREAM_GOOD_STREAK_TO_UPGRADE «хороших»
-        фидбэков подряд (recvFps >= 0.9·effective и rtt < 180 мс) и не менее
-        STREAM_RECOVERY_STABLE_SECONDS секунд непрерывно хорошего приёма;
-        между любыми изменениями — не менее 2.5–3 с (против качелей).
-        Никаких мгновенных обвалов от одного фидбэка.
+        Приоритет «качество → FPS» и профиль запроса:
+        - «плохо» = recvFps < 0.7·effective (джиттер туннеля 25–30 из 30 и
+          50–60 из 60 — норма). RTT сам по себе не причина снижения: только
+          экстремальный RTT (> 1200 мс) и только вместе с просевшим recv
+          (0.7–0.9 от цели);
+        - «хорошо» = recvFps >= 0.9·effective и RTT < 800 мс (туннель ~250 мс
+          считается нормой, качество на нём восстанавливается);
+        - 2 «плохих» подряд (не чаще раза в 2.5 с) → качество −5 до пола
+          MIN_STREAM_QUALITY=40. Пока качество выше пола, FPS не трогаем;
+        - когда качество уже на полу: для «лёгкого» профиля (requested <= 30,
+          туннель) FPS НЕ меняется вообще (остаётся ровно requested); для
+          LAN-профиля (requested > 30) эффективный FPS идёт вниз по лестнице
+          60→50→40→30 и останавливается на 30;
+        - восстановление — после 4 «хороших» подряд И не менее 4 с
+          непрерывно хорошего приёма, и не чаще раза в 3 с с последнего
+          изменения: качество +3 (до requested) и для LAN FPS на ступень вверх
+          (для requested <= 30 FPS не меняется). Никаких мгновенных обвалов
+          от одного фидбэка.
         """
         settings = self._stream_settings
         if not self._stream_active or settings is None:
@@ -731,9 +741,16 @@ class AgentRuntime:
         good = False
         if recv is not None and recv < effective_fps * STREAM_FPS_BAD_RATIO:
             bad = True
-        if rtt is not None and rtt > STREAM_RTT_BAD_MS:
+        elif (
+            recv is not None
+            and rtt is not None
+            and rtt > STREAM_RTT_EXTREME_MS
+            and recv < effective_fps * STREAM_FPS_GOOD_RATIO
+        ):
+            # RTT сам по себе не режет поток; только совсем экстремальный
+            # вместе с уже просевшим (0.7–0.9 от цели) приёмом.
             bad = True
-        if (recv is None or recv >= effective_fps * STREAM_FPS_GOOD_RATIO) and (
+        if recv is not None and recv >= effective_fps * STREAM_FPS_GOOD_RATIO and (
             rtt is None or rtt < STREAM_RTT_GOOD_MS
         ):
             good = True
@@ -748,7 +765,7 @@ class AgentRuntime:
             if self._good_since <= 0.0:
                 self._good_since = now
         else:
-            # Промежуточный фидбэк (например, 0.8–0.9 от цели или RTT 180–300):
+            # Промежуточный фидбэк (0.7–0.9 от цели, либо без recvFps):
             # не снижаемся и не поднимаемся, серии сбрасываем.
             self._bad_streak = 0
             self._good_streak = 0
@@ -757,11 +774,9 @@ class AgentRuntime:
 
         if self._bad_streak >= STREAM_BAD_STREAK_TO_DOWNGRADE:
             if now - self._last_adapt_change >= STREAM_DOWNGRADE_MIN_INTERVAL:
-                critical = recv is not None and recv < effective_fps * STREAM_FPS_CRITICAL_RATIO
-                if self._apply_stream_downgrade(critical=critical):
+                if self._apply_stream_downgrade():
                     logger.info(
-                        "Адаптация потока (снижение%s): fps %.0f, качество %d",
-                        ", критический приём" if critical else "",
+                        "Адаптация потока (снижение): fps %.0f, качество %d",
                         self._effective_fps, self._effective_quality,
                     )
                 self._last_adapt_change = now
@@ -810,40 +825,36 @@ class AgentRuntime:
             logger.debug("Не удалось применить настройки потока", exc_info=True)
         return True
 
-    def _apply_stream_downgrade(self, *, critical: bool = False) -> bool:
+    def _apply_stream_downgrade(self) -> bool:
         """Один шаг снижения. Приоритет — качество, а не FPS:
-        - обычный плохой приём: качество −5 (до пола MIN_STREAM_QUALITY);
-        - качество уже на полу или критический приём (recv < 0.4·effective):
-          эффективный FPS на ступень вниз по лестнице; если FPS уже на
-          минимуме — добираем качеством.
+        - качество выше пола MIN_STREAM_QUALITY: качество −5;
+        - качество уже на полу: для LAN-профиля (requested > 30) эффективный
+          FPS на ступень вниз по лестнице (пол 30); для «лёгкого» профиля
+          (requested <= 30, туннель) FPS не меняется вообще.
         Возвращает True, если настройки изменились.
         """
         fps = float(self._effective_fps)
         quality = int(self._effective_quality)
-        if critical:
-            new_fps = _next_lower_fps(fps, self._requested_fps)
-            if abs(new_fps - fps) >= 1e-6:
-                return self._set_effective_settings(fps=new_fps)
-            if quality > MIN_STREAM_QUALITY:
-                return self._set_effective_settings(
-                    quality=max(MIN_STREAM_QUALITY, quality - STREAM_QUALITY_DOWN_STEP)
-                )
-            return False
         if quality > MIN_STREAM_QUALITY:
             return self._set_effective_settings(
                 quality=max(MIN_STREAM_QUALITY, quality - STREAM_QUALITY_DOWN_STEP)
             )
+        if float(self._requested_fps) <= STREAM_LIGHT_PROFILE_MAX_FPS:
+            return False
         new_fps = _next_lower_fps(fps, self._requested_fps)
         if abs(new_fps - fps) >= 1e-6:
             return self._set_effective_settings(fps=new_fps)
         return False
 
     def _apply_stream_upgrade(self) -> bool:
-        """Один шаг восстановления: качество +3 (не выше base) и, если
-        effective FPS ниже запрошенного, подъём FPS на ступень лестницы."""
+        """Один шаг восстановления: качество +3 (не выше base) и, если это
+        LAN-профиль (requested > 30) и effective FPS ниже запрошенного, подъём
+        FPS на ступень лестницы. Для requested <= 30 FPS не меняется."""
         fps = float(self._effective_fps)
         quality = int(self._effective_quality)
         new_quality = min(int(self._requested_quality), quality + STREAM_QUALITY_UP_STEP)
+        if float(self._requested_fps) <= STREAM_LIGHT_PROFILE_MAX_FPS:
+            return self._set_effective_settings(quality=new_quality)
         new_fps = _next_higher_fps(fps, self._requested_fps)
         return self._set_effective_settings(fps=new_fps, quality=new_quality)
 
@@ -1295,19 +1306,19 @@ class AgentRuntime:
         host = (parsed.hostname or "").lower()
         if host in ("localhost", "127.0.0.1", "::1"):
             warning_parts.append(
-                "Адрес relay указывает на localhost — iPhone не сможет открыть эту ссылку. "
+                "Адрес relay указывает на localhost — телефон не сможет открыть эту ссылку. "
                 "Запустите relay в локальной сети или укажите публичный HTTPS-адрес (EXITY_PUBLIC_RELAY_URL)."
             )
         elif parsed.scheme == "http":
             warning_parts.append(
-                "Ссылка использует HTTP. Приложение откроется в Safari и будет работать, "
+                "Ссылка использует HTTP. Приложение откроется в браузере (Safari на iPhone, Chrome на Android) и будет работать, "
                 "но установка на экран «Домой» и встроенный сканер QR требуют HTTPS-адреса relay."
             )
         warning = " ".join(part for part in warning_parts if part)
         self._pairing = {
             "url": url, "expiresAt": expires_at, "qrDataUrl": qr_data_url, "warning": warning,
         }
-        self.audit.append("pairing_prepared", "Подготовлена привязка iPhone по QR-коду", {"expiresAt": expires_at})
+        self.audit.append("pairing_prepared", "Подготовлена привязка телефона по QR-коду", {"expiresAt": expires_at})
         response: dict[str, Any] = {
             "ok": True, "url": url, "qrDataUrl": qr_data_url, "expiresAt": expires_at,
         }

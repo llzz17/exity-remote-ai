@@ -78,12 +78,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Данные агента:      {cfg.data_dir}")
         print(f"Relay (агент):      {cfg._stored.get('relay_url')}")
         print(f"Relay (HTTP API):   {cfg._stored.get('relay_http_url')}")
-        print(f"Relay (для iPhone): {cfg._stored.get('public_relay_url')}")
+        print(f"Relay (для телефона): {cfg._stored.get('public_relay_url')}")
         print(f"Публичный туннель:  {'включён' if cfg._stored.get('tunnel_enabled') else 'выключен'}")
         print(f"cloudflared:        {cfg._stored.get('cloudflared_path') or 'bin\\cloudflared.exe (автопоиск)'}")
         print(f"Рабочая папка AI:   {cfg._stored.get('workspace_dir')}")
         if not cfg._stored.get("tunnel_enabled") and (cfg._stored.get("public_relay_url") or "").startswith("http://"):
-            print("Примечание: для установки PWA на iPhone и встроенного сканера QR нужен HTTPS — включите туннель (--tunnel-enabled) или self-hosted relay с HTTPS.")
+            print("Примечание: для установки PWA на телефон (iPhone/Android) и встроенного сканера QR нужен HTTPS — включите туннель (--tunnel-enabled) или self-hosted relay с HTTPS.")
     return 0
 
 

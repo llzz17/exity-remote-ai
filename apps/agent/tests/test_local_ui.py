@@ -1,4 +1,4 @@
-"""Тесты локальной панели: токен, статика, привязка iPhone по QR, настройки, аудит."""
+"""Тесты локальной панели: токен, статика, привязка телефона по QR, настройки, аудит."""
 from __future__ import annotations
 
 import asyncio
@@ -35,14 +35,14 @@ async def test_local_panel_end_to_end(tmp_path, monkeypatch):
 
             r = await client.get(f"/?token={token}")
             assert r.status_code == 200 and "text/html" in r.headers["content-type"]
-            assert "Подготовить привязку iPhone по QR-коду" in r.text
+            assert "Подготовить привязку телефона по QR-коду" in r.text
             assert "Content-Security-Policy" in r.headers
             assert 'src="/assets/panel.js"' in r.text and "<script>" not in r.text
 
             for path, ctype in (("/assets/panel.css", "text/css"), ("/assets/panel.js", "application/javascript"), ("/assets/favicon.svg", "image/svg+xml")):
                 r = await client.get(path)
                 assert r.status_code == 200 and ctype in r.headers["content-type"]
-            assert "Подготовить привязку iPhone по QR-коду" in (await client.get("/assets/panel.js")).text
+            assert "Подготовить привязку телефона по QR-коду" in (await client.get("/assets/panel.js")).text
 
             r = await client.get("/api/state")
             assert r.status_code == 401

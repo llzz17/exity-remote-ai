@@ -70,10 +70,10 @@ try {
     }
 
     Write-Host ""
-    Write-Host "  Адрес relay для iPhone:            $PublicRelayUrl" -ForegroundColor Green
-    Write-Host "  Локальная панель агента откроется в браузере на этом ПК (кнопка «Подготовить привязку iPhone по QR-коду»)." -ForegroundColor Green
+    Write-Host "  Адрес relay для телефона:            $PublicRelayUrl" -ForegroundColor Green
+    Write-Host "  Локальная панель агента откроется в браузере на этом ПК (кнопка «Подготовить привязку телефона по QR-коду»)." -ForegroundColor Green
     if ($PublicRelayUrl -like "http://*") {
-        Write-Host "  ВАЖНО: для установки на экран «Домой» и сканера QR нужен HTTPS (см. deploy\README.md). По HTTP приложение работает в Safari." -ForegroundColor Yellow
+        Write-Host "  ВАЖНО: для установки на экран «Домой» и сканера QR нужен HTTPS (см. deploy\README.md). По HTTP приложение работает как вкладка браузера." -ForegroundColor Yellow
     }
     Write-Host ""
 

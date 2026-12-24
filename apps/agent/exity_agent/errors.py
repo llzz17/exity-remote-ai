@@ -12,7 +12,7 @@ class ActionError(RuntimeError):
 
 
 class PairingError(ActionError):
-    """Не удалось подготовить привязку iPhone (relay недоступен и т.п.)."""
+    """Не удалось подготовить привязку телефона (relay недоступен и т.п.)."""
 
     def __init__(self, message: str) -> None:
         super().__init__(message, status_code=502)

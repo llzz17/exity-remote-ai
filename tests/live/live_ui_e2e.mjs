@@ -122,7 +122,7 @@ try {
   panel.on('pageerror', (e) => results.pageErrors.push(`panel: ${e.message}`));
   panel.on('console', (m) => { if (m.type() === 'error') results.consoleErrors.push(`panel: ${m.text()}`); });
   await panel.goto(ready.panelUrl, { waitUntil: 'domcontentloaded' });
-  await panel.getByRole('button', { name: /Подготовить привязку iPhone по QR-коду/ }).waitFor({ timeout: 10000 });
+  await panel.getByRole('button', { name: /Подготовить привязку телефона по QR-коду/ }).waitFor({ timeout: 10000 });
   await panel.waitForFunction(() => document.querySelector('#chip-relay .chip-value')?.textContent?.includes('на связи'), null, { timeout: 10000 });
   await panel.screenshot({ path: path.join(SHOTS, '01-panel-idle.png') });
   results.screenshots.push('01-panel-idle.png');
@@ -130,7 +130,7 @@ try {
 
   const [pairResp] = await Promise.all([
     panel.waitForResponse((r) => r.url().includes('/api/pairing/start') && r.request().method() === 'POST', { timeout: 15000 }),
-    panel.getByRole('button', { name: /Подготовить привязку iPhone по QR-коду/ }).click(),
+    panel.getByRole('button', { name: /Подготовить привязку телефона по QR-коду/ }).click(),
   ]);
   const pairing = await pairResp.json();
   if (!pairing.ok || !pairing.url || !pairing.qrDataUrl) throw new Error('pairing/start failed: ' + JSON.stringify(pairing));
