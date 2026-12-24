@@ -15,8 +15,18 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
+import httpx
+
 from .approval import ApprovalManager
-from .config import AgentConfig, ConfigError, detect_lan_ip
+from .config import (
+    LOCAL_NO_KEY_PLACEHOLDER,
+    AgentConfig,
+    ConfigError,
+    detect_lan_ip,
+    normalize_ai_base_url,
+    validate_ai_api_key,
+    validate_ai_model,
+)
 from .crypto import (
     CryptoError,
     build_pairing_url,
@@ -36,13 +46,81 @@ try:  # версия пакета
 except Exception:  # pragma: no cover
     AGENT_VERSION = "1.0.0"
 
+AI_PROBE_TIMEOUT = 10.0
+AI_PROBE_MODELS_LIMIT = 10
+
+
+def _new_async_http_client(timeout: float) -> httpx.AsyncClient:
+    """Фабрика HTTP-клиента для проверки подключения AI-провайдера (подменяется в тестах)."""
+    return httpx.AsyncClient(timeout=timeout)
+
+
+async def probe_ai_models(base_url: str, api_key: str = "", *, timeout: float = AI_PROBE_TIMEOUT) -> dict[str, Any]:
+    """Проверка подключения к OpenAI-совместимому серверу: GET {base_url}/models.
+
+    Ключ никогда не попадает в текст ошибки и не логируется.
+    """
+    url = str(base_url or "").rstrip("/") + "/models"
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        async with _new_async_http_client(timeout) as client:
+            response = await client.get(url, headers=headers)
+            status = response.status_code
+            body = response.content
+    except httpx.TimeoutException:
+        return {"ok": False, "error": "Сервер не ответил вовремя (таймаут 10 с). Проверьте адрес и доступность сервера."}
+    except httpx.HTTPError as exc:
+        return {"ok": False, "error": f"Не удалось подключиться к серверу ({type(exc).__name__}). Проверьте адрес API и сеть."}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Ошибка проверки AI-провайдера: %s", type(exc).__name__)
+        return {"ok": False, "error": "Не удалось выполнить проверку подключения."}
+    if status in (401, 403):
+        return {"ok": False, "error": f"Сервер отклонил API-ключ (HTTP {status}). Проверьте ключ."}
+    if status == 404:
+        return {"ok": False, "error": "Эндпоинт /models не найден (HTTP 404). Проверьте адрес API — обычно он заканчивается на /v1."}
+    if status == 405:
+        return {"ok": False, "error": "Сервер не поддерживает GET /models (HTTP 405)."}
+    if status < 200 or status >= 300:
+        return {"ok": False, "error": f"Сервер API ответил ошибкой (HTTP {status})."}
+    try:
+        data = json.loads(body.decode("utf-8", "replace")) if body else None
+    except (ValueError, TypeError, UnicodeDecodeError):
+        data = None
+    if data is None:
+        return {"ok": False, "error": "Сервер ответил, но это не JSON OpenAI-совместимого API. Проверьте адрес."}
+    models: list[str] = []
+    if isinstance(data, dict):
+        raw_items = data.get("data")
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    models.append(item["id"])
+                elif isinstance(item, str):
+                    models.append(item)
+        elif isinstance(data.get("models"), list):
+            for item in data["models"]:
+                if isinstance(item, dict):
+                    name = item.get("id") or item.get("name") or item.get("model")
+                    if isinstance(name, str):
+                        models.append(name)
+    elif isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                models.append(item["id"])
+    return {"ok": True, "models": models[:AI_PROBE_MODELS_LIMIT]}
+
 MIN_STREAM_QUALITY = 40
 MAX_STREAM_QUALITY = 85
+# 60 — только для обратной совместимости со старыми клиентами (LAN-профиль
+# >30 fps). Новый целевой профиль — стабильные 30 fps (LAN и туннель):
+# для запросов <= 30 эффективный FPS не меняется и всегда равен 30.
 MAX_STREAM_FPS = 60.0
-# Лестница эффективного FPS для адаптации LAN-профиля: вниз по ступеням при
-# плохом канале, вверх — к запрошенному клиентом значению. Ниже 30 FPS не
-# опускаемся (24/15 убраны), а для «лёгких» запросов (<= 30, туннель) FPS
-# вообще не адаптируется — см. STREAM_LIGHT_PROFILE_MAX_FPS.
+# Лестница эффективного FPS для адаптации LAN-профиля (старые клиенты >30 fps):
+# вниз по ступеням при плохом канале, вверх — к запрошенному значению. Ниже
+# 30 FPS не опускаемся (24/15 убраны), а для «лёгких» запросов (<= 30 — туннель
+# и новый LAN-профиль) FPS вообще не адаптируется: см. STREAM_LIGHT_PROFILE_MAX_FPS.
 STREAM_FPS_LADDER = (60.0, 50.0, 40.0, 30.0)
 STREAM_MIN_EFFECTIVE_FPS = 30.0
 STREAM_LIGHT_PROFILE_MAX_FPS = 30.0
@@ -53,13 +131,15 @@ STREAM_QUALITY_UP_STEP = 3
 STREAM_RESOLUTION_SCALES = (1.0, 0.75, 0.6, 0.45)
 STREAM_MIN_EFFECTIVE_WIDTH = 480
 STREAM_MIN_EFFECTIVE_HEIGHT = 270
-# «Плохо» — приём ниже 70% от эффективной цели (джиттер 25–30 из 30 и 50–60
-# из 60 — это норма, а не повод резать качество/FPS).
-STREAM_FPS_BAD_RATIO = 0.7
-# «Хорошо» — не ниже 80% от цели (гистерезис 0.7–0.8: нейтральная зона).
-# RTT туннеля ~250 мс — норма, поэтому порог мягкий (800 мс): на туннеле
-# качество/разрешение восстанавливаются, как и на LAN.
-STREAM_FPS_GOOD_RATIO = 0.8
+# «Плохо» — приём ниже 85% от эффективной цели: для 30 fps это <25.5
+# (24 fps — уже плохо: качество/разрешение снижаются, пока не станет стабильно
+# ~30), для 60 fps (старые клиенты) — <51.
+STREAM_FPS_BAD_RATIO = 0.85
+# «Хорошо» — не ниже 90% от цели: для 30 fps это >=27, для 60 fps >=54.
+# Между 0.85 и 0.9 — нейтральная зона гистерезиса (25.5–27 при 30 fps):
+# на ровных 30 fps настройки не дёргаются. RTT туннеля ~250 мс — норма,
+# поэтому порог мягкий (800 мс): на туннеле качество/разрешение восстанавливаются.
+STREAM_FPS_GOOD_RATIO = 0.9
 STREAM_RTT_GOOD_MS = 800.0
 # Экстремальный RTT (авария канала/буфер) режет только вместе с просевшим
 # приёмом ниже 90% — самостоятельным основанием RTT не является.
@@ -82,7 +162,10 @@ STREAM_WATCHDOG_INTERVAL_SECONDS = 1.0
 # relay/туннеля (иначе RTT растёт до десятков секунд, а FPS падает до 4–7).
 STREAM_ACK_DEFAULT_RTT_MS = 250.0
 STREAM_ACK_RTT_MIN_MS = 20.0
-STREAM_ACK_RTT_MAX_MS = 300.0
+# Верхняя граница RTT в формуле окна. Берём 500 мс, чтобы при туннельном
+# джиттере 300–500 мс окно не ограничивало 30 fps (при 250 мс — те же 10
+# кадров, при 500 мс — 17, но >600 мс окно всё равно сжимается до ≤4).
+STREAM_ACK_RTT_MAX_MS = 500.0
 STREAM_ACK_WINDOW_MIN = 2
 STREAM_ACK_WINDOW_MAX = 24
 STREAM_ACK_HIGH_RTT_MS = 600.0
@@ -540,10 +623,18 @@ class AgentRuntime:
             logger.debug("Не удалось получить размер экрана", exc_info=True)
         return 1920, 1080
 
-    def _ai_status_block(self) -> dict[str, Any]:
+    def _ai_summary(self) -> dict[str, Any]:
+        provider = self.config.active_provider()
         return {
             "configured": self.config.api_configured(),
             "model": self.config.deepseek_model,
+            "provider": str(provider.get("name") or "") if provider else "",
+            "providerId": str(provider.get("id") or "") if provider else "",
+        }
+
+    def _ai_status_block(self) -> dict[str, Any]:
+        return {
+            **self._ai_summary(),
             "busy": bool(getattr(self.orchestrator, "busy", False)),
         }
 
@@ -558,11 +649,7 @@ class AgentRuntime:
             "os": platform.platform(),
             "screen": {"width": width, "height": height},
             "remoteEnabled": self.config.remote_enabled,
-            "ai": {
-                "configured": self.config.api_configured(),
-                "model": self.config.deepseek_model,
-                "workspace": str(self.files.workspace_dir),
-            },
+            "ai": {**self._ai_summary(), "workspace": str(self.files.workspace_dir)},
             "stream": {"active": self._stream_active},
         }
 
@@ -908,12 +995,16 @@ class AgentRuntime:
         """Адаптация потока по фидбэку телефона (recvFps/rttMs).
 
         Приоритет «качество → FPS» и профиль запроса:
-        - «плохо» = recvFps < 0.7·effective (джиттер туннеля 25–30 из 30 и
-          50–60 из 60 — норма). RTT сам по себе не причина снижения: только
-          экстремальный RTT (> 1200 мс) и только вместе с просевшим recv
-          (0.7–0.9 от цели);
+        - новый целевой профиль — стабильные 30 fps (LAN и туннель; 60 fps
+          остаётся только для старых клиентов, запрашивающих >30);
+        - «плохо» = recvFps < 0.85·effective: для 30 fps это <25.5 (24 fps —
+          уже плохо: снижаем качество, затем разрешение, пока не станет
+          стабильно ~30), для 60 fps <51. RTT сам по себе не причина снижения:
+          только экстремальный RTT (> 1200 мс) и только вместе с просевшим
+          recv (< 0.9·effective);
         - «хорошо» = recvFps >= 0.9·effective и RTT < 800 мс (туннель ~250 мс
-          считается нормой, качество на нём восстанавливается);
+          считается нормой, качество на нём восстанавливается); между 0.85 и
+          0.9 — нейтрально (25.5–27 при 30 fps: настройки не дёргаются);
         - 2 «плохих» подряд (не чаще раза в 2.5 с) → качество −5 до пола
           MIN_STREAM_QUALITY=40. Пока качество выше пола, FPS не трогаем;
         - когда качество уже на полу: для «лёгкого» профиля (requested <= 30,
@@ -956,7 +1047,7 @@ class AgentRuntime:
             and recv < effective_fps * STREAM_RTT_EXTREME_RECV_RATIO
         ):
             # RTT сам по себе не режет поток; только совсем экстремальный
-            # вместе с уже просевшим (0.7–0.9 от цели) приёмом.
+            # вместе с уже просевшим (< 0.9 от цели) приёмом.
             bad = True
         if recv is not None and recv >= effective_fps * STREAM_FPS_GOOD_RATIO and (
             rtt is None or rtt < STREAM_RTT_GOOD_MS
@@ -973,7 +1064,7 @@ class AgentRuntime:
             if self._good_since <= 0.0:
                 self._good_since = now
         else:
-            # Промежуточный фидбэк (0.7–0.9 от цели, либо без recvFps):
+            # Промежуточный фидбэк (0.85–0.9 от цели, либо без recvFps):
             # не снижаемся и не поднимаемся, серии сбрасываем.
             self._bad_streak = 0
             self._good_streak = 0
@@ -1375,11 +1466,19 @@ class AgentRuntime:
     # AI: события, настройки, подтверждения
     # =====================================================================
     def _ai_settings(self) -> dict[str, Any]:
+        provider = self.config.active_provider()
+        api_key = self.config.api_key()
+        if not api_key and self.config.api_configured():
+            # Локальный сервер без ключа (Ollama/LM Studio/vLLM): оркестратор и
+            # DeepSeekClient требуют непустой api_key, сервер игнорирует заголовок.
+            api_key = LOCAL_NO_KEY_PLACEHOLDER
         return {
-            "api_key": self.config.api_key(),
+            "api_key": api_key,
             "model": self.config.deepseek_model,
             "base_url": self.config.deepseek_base_url,
             "workspace_dir": str(self.files.workspace_dir),
+            "provider_id": str(provider.get("id") or "") if provider else "",
+            "provider_name": str(provider.get("name") or "") if provider else "",
         }
 
     def _approval_available(self) -> bool:
@@ -1470,9 +1569,9 @@ class AgentRuntime:
             "tunnel": self.tunnel_info(),
             "phonesOnline": int(self._phones_online),
             "ai": {
-                "configured": self.config.api_configured(),
-                "model": self.config.deepseek_model,
+                **self._ai_summary(),
                 "workspace": str(self.files.workspace_dir),
+                "providers": self.config.public_providers(),
             },
             "pairing": self.pairing_state(),
             "version": AGENT_VERSION,
@@ -1598,19 +1697,17 @@ class AgentRuntime:
         key_changed = False
         changed: list[str] = []
         pending_key: str | None = None
+        pending_model: str | None = None
         if isinstance(api_key, str) and api_key.strip():
-            clean_key = api_key.strip()
-            if len(clean_key) > 300 or any(ch.isspace() for ch in clean_key):
-                raise ActionError("Некорректный формат API-ключа DeepSeek (пробелы или слишком длинная строка).")
-            pending_key = clean_key
+            try:
+                pending_key = validate_ai_api_key(api_key)
+            except ValueError as exc:
+                raise ActionError(str(exc)) from exc
         if isinstance(model, str) and model.strip():
-            clean_model = model.strip()
-            if len(clean_model) > 100 or any(ch.isspace() for ch in clean_model):
-                raise ActionError("Некорректное имя модели DeepSeek.")
-            self.config.deepseek_model = clean_model
-            if hasattr(self.config, "_stored"):
-                self.config._stored["deepseek_model"] = clean_model
-            changed.append("model")
+            try:
+                pending_model = validate_ai_model(model)
+            except ValueError as exc:
+                raise ActionError(str(exc)) from exc
         if isinstance(workspace, str) and workspace.strip():
             try:
                 new_workspace = await asyncio.to_thread(self.files.set_workspace, workspace.strip())
@@ -1620,12 +1717,19 @@ class AgentRuntime:
             if hasattr(self.config, "_stored"):
                 self.config._stored["workspace_dir"] = new_workspace
             changed.append("workspace")
+        provider = self.config.active_provider()
+        if pending_model is not None and provider is not None:
+            try:
+                self.config.update_provider(provider["id"], model=pending_model)
+            except ValueError as exc:
+                raise ActionError(str(exc)) from exc
+            changed.append("model")
         if pending_key is not None:
             try:
                 self.config.set_api_key(pending_key)
             except Exception as exc:
-                logger.exception("Не удалось защитить ключ DeepSeek через DPAPI")
-                raise ActionError("Не удалось сохранить ключ DeepSeek на этом компьютере.", 500) from exc
+                logger.exception("Не удалось защитить API-ключ через DPAPI")
+                raise ActionError("Не удалось сохранить API-ключ на этом компьютере.", 500) from exc
             key_changed = True
             changed.append("api_key")
         if changed:
@@ -1641,6 +1745,163 @@ class AgentRuntime:
             "workspace": str(self.files.workspace_dir),
             "apiKeyChanged": key_changed,
         }
+
+    # ---- Управление AI-провайдерами (локальная панель) -------------------
+    def ai_providers_state(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "activeProviderId": self.config.active_provider_id(),
+            "providers": self.config.public_providers(),
+            "ai": self._ai_summary(),
+        }
+
+    def _ai_providers_payload(self) -> dict[str, Any]:
+        return {
+            "activeProviderId": self.config.active_provider_id(),
+            "providers": self.config.public_providers(),
+        }
+
+    async def _commit_ai_providers(self, kind: str, summary: str, meta: dict[str, Any] | None = None) -> None:
+        try:
+            await asyncio.to_thread(self.config.save)
+        except ConfigError as exc:
+            raise ActionError(str(exc), 500) from exc
+        self.audit.append(kind, summary[:480], meta or {})
+        await self._broadcast_status()
+
+    async def add_ai_provider(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ActionError("Некорректные данные AI-провайдера.")
+        base_url = payload.get("baseUrl", payload.get("base_url"))
+        model = payload.get("model")
+        name = payload.get("name")
+        api_key = payload.get("apiKey", payload.get("api_key"))
+        try:
+            provider = self.config.add_provider(
+                base_url=base_url, model=model, name=name, api_key=api_key,
+                activate=bool(payload.get("activate")),
+            )
+        except ValueError as exc:
+            raise ActionError(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - ошибка DPAPI и т.п.
+            logger.exception("Не удалось сохранить API-ключ AI-провайдера")
+            raise ActionError("Не удалось сохранить API-ключ на этом компьютере.", 500) from exc
+        public = self.config.public_provider(provider)
+        await self._commit_ai_providers(
+            "ai_provider_added",
+            f"Добавлен AI-провайдер: {public['name']} ({public['baseUrl']}, модель {public['model']})",
+            {"id": public["id"], "active": public["active"]},
+        )
+        return {"ok": True, "provider": public, **self._ai_providers_payload()}
+
+    async def update_ai_provider(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ActionError("Некорректные данные AI-провайдера.")
+        provider_id = payload.get("id")
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise ActionError("Не указан идентификатор AI-провайдера.")
+        base_url = payload.get("baseUrl", payload.get("base_url")) if ("baseUrl" in payload or "base_url" in payload) else None
+        api_key = payload.get("apiKey", payload.get("api_key")) if ("apiKey" in payload or "api_key" in payload) else None
+        try:
+            provider = self.config.update_provider(
+                provider_id.strip(),
+                name=payload.get("name") if "name" in payload else None,
+                base_url=base_url,
+                model=payload.get("model") if "model" in payload else None,
+                api_key=api_key,
+                clear_api_key=bool(payload.get("clearApiKey")),
+            )
+        except ValueError as exc:
+            raise ActionError(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Не удалось сохранить API-ключ AI-провайдера")
+            raise ActionError("Не удалось сохранить API-ключ на этом компьютере.", 500) from exc
+        public = self.config.public_provider(provider)
+        await self._commit_ai_providers(
+            "ai_provider_updated",
+            f"Изменён AI-провайдер: {public['name']} ({public['baseUrl']}, модель {public['model']})",
+            {"id": public["id"], "active": public["active"]},
+        )
+        return {"ok": True, "provider": public, **self._ai_providers_payload()}
+
+    async def delete_ai_provider(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ActionError("Некорректные данные AI-провайдера.")
+        provider_id = payload.get("id")
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise ActionError("Не указан идентификатор AI-провайдера.")
+        existing = self.config.get_provider(provider_id.strip())
+        old_name = str(existing.get("name") or "") if existing else ""
+        try:
+            deleted = self.config.delete_provider(provider_id.strip())
+        except ValueError as exc:
+            raise ActionError(str(exc)) from exc
+        await self._commit_ai_providers(
+            "ai_provider_deleted",
+            f"Удалён AI-провайдер: {old_name or deleted}",
+            {"id": deleted},
+        )
+        return {"ok": True, "deleted": deleted, **self._ai_providers_payload()}
+
+    async def activate_ai_provider(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ActionError("Некорректные данные AI-провайдера.")
+        provider_id = payload.get("id")
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise ActionError("Не указан идентификатор AI-провайдера.")
+        try:
+            provider = self.config.set_active_provider(provider_id.strip())
+        except ValueError as exc:
+            raise ActionError(str(exc)) from exc
+        public = self.config.public_provider(provider)
+        await self._commit_ai_providers(
+            "ai_provider_activated",
+            f"Активный AI-провайдер: {public['name']} ({public['baseUrl']}, модель {public['model']})",
+            {"id": public["id"]},
+        )
+        return {"ok": True, "provider": public, **self._ai_providers_payload()}
+
+    async def test_ai_provider(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ActionError("Некорректные данные для проверки подключения.")
+        provider_id = payload.get("id")
+        provider: dict[str, Any] | None = None
+        if isinstance(provider_id, str) and provider_id.strip():
+            provider = self.config.get_provider(provider_id.strip())
+            if provider is None:
+                raise ActionError("AI-провайдер не найден.")
+        raw_base = payload.get("baseUrl", payload.get("base_url"))
+        if isinstance(raw_base, str) and raw_base.strip():
+            try:
+                base_url = normalize_ai_base_url(raw_base)
+            except ValueError as exc:
+                raise ActionError(str(exc)) from exc
+        elif provider is not None:
+            base_url = str(provider.get("base_url") or "")
+        else:
+            raise ActionError("Укажите адрес API для проверки подключения.")
+        raw_key = payload.get("apiKey", payload.get("api_key"))
+        api_key = ""
+        if isinstance(raw_key, str) and raw_key.strip():
+            try:
+                api_key = validate_ai_api_key(raw_key) or ""
+            except ValueError as exc:
+                raise ActionError(str(exc)) from exc
+        elif provider is not None:
+            api_key = self.config.provider_api_key(provider)
+        result = await probe_ai_models(base_url, api_key)
+        name = (str(provider.get("name") or "") if provider is not None else "") or base_url
+        if result.get("ok"):
+            count = len(result.get("models") or [])
+            summary = f"Проверка AI-провайдера {name}: успех" + (f" ({count} моделей)" if count else "")
+        else:
+            summary = f"Проверка AI-провайдера {name}: ошибка — {str(result.get('error') or '')[:200]}"
+        self.audit.append(
+            "ai_provider_tested",
+            summary[:480],
+            {"id": str(provider.get("id")) if provider else "", "ok": bool(result.get("ok"))},
+        )
+        return result
 
     async def set_remote_enabled(self, enabled: bool, *, source: str = "panel") -> bool:
         enabled = bool(enabled)

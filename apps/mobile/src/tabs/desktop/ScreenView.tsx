@@ -12,16 +12,16 @@ import { Loader2, MonitorOff, PauseCircle, WifiOff, ZoomIn, ZoomOut } from 'luci
 import { clamp } from '../../lib/format';
 import { streamStore } from '../../state/streamStore';
 
-export type DesktopMode = 'touchpad' | 'screen' | 'view';
 export type PlaceholderKind = 'paused' | 'offline' | 'connecting';
 
 interface ScreenViewProps {
-  mode: DesktopMode;
   /** Stream is requested and the app is connected to an online agent. */
   live: boolean;
   /** Input may be sent (connected + agent online + remote enabled). */
   enabled: boolean;
   sendInput: (payload: Record<string, unknown> & { kind: string }) => boolean;
+  /** Round-trip time shown in the stats chip (optional). */
+  rttMs?: number | null;
   placeholderKind: PlaceholderKind | null;
   placeholderTitle: string;
   placeholderHint: string;
@@ -64,16 +64,34 @@ type Gesture =
       startView: View;
       startT: number;
       moved: boolean;
+      /** true → pinch zoom / pan; false → two-finger drag scrolls the PC screen */
+      zooming: boolean;
+      lastDist: number;
+      lastMidX: number;
+      lastMidY: number;
+      wheelTotal: number;
     }
   | { kind: 'drag'; id: number }
   | { kind: 'suppress' };
 
 const MIN_SCALE = 1;
 const MAX_SCALE = 4;
+/** Movement (px) below which a press is still a tap. */
 const TAP_MOVE = 8;
-const TAP_MS = 350;
+/** Movement (px) that turns a single-finger press into a drag. */
 const DRAG_START_MOVE = 6;
-const DRAG_START_MS = 150;
+/** Hold still this long → right click. */
+const LONG_PRESS_MS = 450;
+/** Two-finger tap limits (right click at the midpoint). */
+const TWO_FINGER_TAP_MS = 350;
+const TWO_FINGER_TAP_MOVE = 10;
+/** Per-frame finger distance change (ratio) that switches a 1× two-finger gesture from scroll to zoom. */
+const PINCH_DECISION_RATIO = 0.04;
+/** Quick second tap → toggle zoom (1× ↔ 2×). */
+const DOUBLE_TAP_MS = 300;
+const DOUBLE_TAP_DIST = 28;
+/** Wheel units per CSS pixel of two-finger scroll (same gain the touchpad used). */
+const WHEEL_FACTOR = 0.011;
 
 function clampView(view: View, vp: Size, base: Rect | null): View {
   const s = clamp(view.s, MIN_SCALE, MAX_SCALE);
@@ -96,16 +114,22 @@ function sameView(a: View, b: View): boolean {
 }
 
 /**
- * Live desktop image with zoom/pan and pointer gestures.
- * - view / touchpad modes: pinch, pan (when zoomed), double-tap 1× ↔ 2×.
- * - screen mode ("Экран"): direct touch (tap = move+click, drag = hold+move, 2-finger tap = right click),
- *   pinch/pan still control the view.
+ * Live desktop image — the single controller of the Desktop tab (no touchpad,
+ * no mode switcher). Gestures directly on the image:
+ *  - tap → left click at the mapped PC point (double tap toggles zoom 1× ↔ 2×,
+ *    while both taps still click, so a PC double-click also works);
+ *  - drag → hold left button at the start point, move, release;
+ *  - hold still ~450 ms → right click;
+ *  - two fingers → pinch zoom (and pan while zoomed), two-finger drag at 1×
+ *    scrolls the PC screen (wheel), two-finger tap → right click;
+ *  - wheel button «Увеличить» ↔ «Сбросить · N×» in the top-right corner.
+ * Touch coordinates are always mapped through the current zoom/pan transform.
  */
 export const ScreenView = memo(function ScreenView({
-  mode,
   live,
   enabled,
   sendInput,
+  rttMs = null,
   placeholderKind,
   placeholderTitle,
   placeholderHint,
@@ -119,8 +143,6 @@ export const ScreenView = memo(function ScreenView({
   const viewRef = useRef<View>({ s: 1, tx: 0, ty: 0 });
   const frameRef = useRef(frame);
   frameRef.current = frame;
-  const modeRef = useRef(mode);
-  modeRef.current = mode;
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
   const sendRef = useRef(sendInput);
@@ -188,8 +210,13 @@ export const ScreenView = memo(function ScreenView({
   /* ---- gesture refs ---- */
   const pointersRef = useRef<Map<number, PointerInfo>>(new Map());
   const gestureRef = useRef<Gesture>({ kind: 'none' });
+  const pendingStartRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
   const dragPosRef = useRef<{ x: number; y: number } | null>(null);
   const dragRafRef = useRef<number | null>(null);
+  const pinchRafRef = useRef<number | null>(null);
+  const wheelRafRef = useRef<number | null>(null);
+  const pendWheelRef = useRef({ dx: 0, dy: 0 });
   const lastTapRef = useRef<{ t: number; x: number; y: number }>({ t: 0, x: 0, y: 0 });
   const decodeUpdateRef = useRef(0);
 
@@ -237,6 +264,7 @@ export const ScreenView = memo(function ScreenView({
     return { x: (bx - b.x) / b.w, y: (by - b.y) / b.h };
   }, []);
 
+  /** Viewport px → normalized image coordinates clamped to 0..1 (correct under zoom/pan). */
   const toClampedNorm = useCallback(
     (px: number, py: number) => {
       const norm = toImageNorm(px, py);
@@ -268,6 +296,13 @@ export const ScreenView = memo(function ScreenView({
     zoomAt(size.w / 2, size.h / 2, 2);
   }, [applyView, zoomAt]);
 
+  const clearLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }, []);
+
   const cancelDragFrame = useCallback(() => {
     if (dragRafRef.current !== null) {
       cancelAnimationFrame(dragRafRef.current);
@@ -284,17 +319,140 @@ export const ScreenView = memo(function ScreenView({
     });
   }, []);
 
-  /* ---- release held mouse button if unmounted mid-drag ---- */
+  const flushWheel = useCallback(() => {
+    wheelRafRef.current = null;
+    const wheel = pendWheelRef.current;
+    if (wheel.dx === 0 && wheel.dy === 0) return;
+    pendWheelRef.current = { dx: 0, dy: 0 };
+    sendRef.current({ kind: 'wheel', dx: wheel.dx, dy: wheel.dy });
+  }, []);
+
+  const scheduleWheelFlush = useCallback(() => {
+    if (wheelRafRef.current !== null) return;
+    wheelRafRef.current = requestAnimationFrame(flushWheel);
+  }, [flushWheel]);
+
+  const cancelWheel = useCallback(() => {
+    if (wheelRafRef.current !== null) {
+      cancelAnimationFrame(wheelRafRef.current);
+      wheelRafRef.current = null;
+    }
+    pendWheelRef.current = { dx: 0, dy: 0 };
+  }, []);
+
+  const cancelPinchFrame = useCallback(() => {
+    if (pinchRafRef.current !== null) {
+      cancelAnimationFrame(pinchRafRef.current);
+      pinchRafRef.current = null;
+    }
+  }, []);
+
+  /** Applies one frame of the current two-finger gesture (pinch/pan when zoomed, wheel scroll at 1×). */
+  const processPinchFrame = useCallback(() => {
+    pinchRafRef.current = null;
+    const g = gestureRef.current;
+    if (g.kind !== 'pinch') return;
+    const a = pointersRef.current.get(g.idA);
+    const b = pointersRef.current.get(g.idB);
+    if (!a || !b) return;
+    const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+    const midX = (a.x + b.x) / 2;
+    const midY = (a.y + b.y) / 2;
+
+    if (!g.zooming) {
+      // Still at 1×: decide per frame whether the fingers spread (→ pinch zoom)
+      // or move together (→ two-finger scroll). Frame batching hides the
+      // per-finger event interleaving, so a parallel scroll never looks like a pinch.
+      const frameRatio = dist / Math.max(1, g.lastDist);
+      if (Math.abs(frameRatio - 1) > PINCH_DECISION_RATIO) {
+        g.zooming = true;
+        g.startDist = dist;
+        g.startMidX = midX;
+        g.startMidY = midY;
+        g.startView = viewRef.current;
+        g.lastDist = dist;
+        g.lastMidX = midX;
+        g.lastMidY = midY;
+        g.moved = true;
+        return;
+      }
+      const moveX = midX - g.lastMidX;
+      const moveY = midY - g.lastMidY;
+      g.lastDist = dist;
+      g.lastMidX = midX;
+      g.lastMidY = midY;
+      g.wheelTotal += Math.abs(moveX) + Math.abs(moveY);
+      if (g.wheelTotal > TWO_FINGER_TAP_MOVE) g.moved = true;
+      if ((moveX !== 0 || moveY !== 0) && enabledRef.current) {
+        // Fingers down → positive dy → wheel up (natural scrolling), same as the old touchpad.
+        pendWheelRef.current.dx += -moveX * WHEEL_FACTOR;
+        pendWheelRef.current.dy += moveY * WHEEL_FACTOR;
+        scheduleWheelFlush();
+      }
+      return;
+    }
+
+    // Pinch zoom + pan (also when already zoomed: two-finger drag pans the view).
+    const start = g.startView;
+    const s2 = clamp((start.s * dist) / g.startDist, MIN_SCALE, MAX_SCALE);
+    const bx = (g.startMidX - start.tx) / start.s;
+    const by = (g.startMidY - start.ty) / start.s;
+    applyView({ s: s2, tx: midX - s2 * bx, ty: midY - s2 * by });
+    g.lastDist = dist;
+    g.lastMidX = midX;
+    g.lastMidY = midY;
+    if (
+      Math.abs(dist - g.startDist) > TWO_FINGER_TAP_MOVE ||
+      Math.hypot(midX - g.startMidX, midY - g.startMidY) > TWO_FINGER_TAP_MOVE
+    ) {
+      g.moved = true;
+    }
+  }, [applyView, scheduleWheelFlush]);
+
+  const schedulePinchFrame = useCallback(() => {
+    if (pinchRafRef.current !== null) return;
+    pinchRafRef.current = requestAnimationFrame(processPinchFrame);
+  }, [processPinchFrame]);
+
+  const toggleDoubleTapZoom = useCallback(
+    (px: number, py: number) => {
+      const v = viewRef.current;
+      if (v.s > 1.05) applyView({ s: 1, tx: 0, ty: 0 });
+      else zoomAt(px, py, 2);
+    },
+    [applyView, zoomAt],
+  );
+
+  /* ---- release held mouse button / timers if unmounted mid-gesture ---- */
   useEffect(() => {
     return () => {
-      if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
+      cancelDragFrame();
+      cancelPinchFrame();
+      cancelWheel();
+      clearLongPress();
       if (gestureRef.current.kind === 'drag') {
         sendRef.current({ kind: 'button', button: 'left', action: 'up' });
       }
       pointersRef.current.clear();
       gestureRef.current = { kind: 'none' };
     };
-  }, []);
+  }, [cancelDragFrame, cancelPinchFrame, cancelWheel, clearLongPress]);
+
+  /* ---- abort single-finger control gestures when input gets disabled ---- */
+  useEffect(() => {
+    if (enabled) return;
+    clearLongPress();
+    cancelDragFrame();
+    cancelPinchFrame();
+    cancelWheel();
+    if (gestureRef.current.kind === 'drag') {
+      sendRef.current({ kind: 'button', button: 'left', action: 'up' });
+    }
+    pointersRef.current.clear();
+    gestureRef.current = { kind: 'none' };
+    pendingStartRef.current = null;
+    dragPosRef.current = null;
+  }, [enabled, clearLongPress, cancelDragFrame, cancelPinchFrame, cancelWheel]);
 
   /* ---- pointer handlers ---- */
   const onPointerDown = useCallback(
@@ -311,12 +469,30 @@ export const ScreenView = memo(function ScreenView({
       const pointers = pointersRef.current;
       pointers.set(event.pointerId, pt);
       const count = pointers.size;
-      const direct = modeRef.current === 'screen' && enabledRef.current;
+      const direct = enabledRef.current;
       const now = performance.now();
 
       if (count === 1) {
         if (direct) {
           gestureRef.current = { kind: 'pending', id: event.pointerId, startT: now };
+          pendingStartRef.current = { x: pt.x, y: pt.y };
+          clearLongPress();
+          const pointerId = event.pointerId;
+          longPressTimerRef.current = window.setTimeout(() => {
+            longPressTimerRef.current = null;
+            const g = gestureRef.current;
+            const start = pendingStartRef.current;
+            if (g.kind !== 'pending' || g.id !== pointerId || !start) return;
+            if (pointersRef.current.size !== 1) return;
+            clearLongPress();
+            const norm = toClampedNorm(start.x, start.y);
+            if (norm) {
+              sendRef.current({ kind: 'move_abs', x: norm.x, y: norm.y });
+              sendRef.current({ kind: 'button', button: 'right', action: 'click' });
+            }
+            // Hold-still → right click; ignore the rest of this touch.
+            gestureRef.current = { kind: 'suppress' };
+          }, LONG_PRESS_MS);
         } else {
           gestureRef.current = {
             kind: 'pan',
@@ -331,6 +507,7 @@ export const ScreenView = memo(function ScreenView({
       }
 
       if (count === 2) {
+        clearLongPress();
         const gesture = gestureRef.current;
         if (gesture.kind === 'drag') {
           // Second finger interrupts a direct-touch drag: release the mouse button first.
@@ -341,24 +518,32 @@ export const ScreenView = memo(function ScreenView({
         const entries = Array.from(pointers.entries());
         const [idA, a] = entries[0];
         const [idB, b] = entries[1];
-        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+        const startMidX = (a.x + b.x) / 2;
+        const startMidY = (a.y + b.y) / 2;
+        const startView = viewRef.current;
         gestureRef.current = {
           kind: 'pinch',
           idA,
           idB,
-          startDist: Math.max(1, dist),
-          startMidX: (a.x + b.x) / 2,
-          startMidY: (a.y + b.y) / 2,
-          startView: viewRef.current,
+          startDist: dist,
+          startMidX,
+          startMidY,
+          startView,
           startT: now,
           moved: false,
+          // Already zoomed → pinch/pan immediately; at 1× the first frame decides scroll vs zoom.
+          zooming: startView.s > 1.001,
+          lastDist: dist,
+          lastMidX: startMidX,
+          lastMidY: startMidY,
+          wheelTotal: 0,
         };
-        return;
       }
 
       // 3+ pointers: ignore input but keep tracking so cleanup is correct.
     },
-    [cancelDragFrame, viewportPoint],
+    [cancelDragFrame, clearLongPress, toClampedNorm, viewportPoint],
   );
 
   const onPointerMove = useCallback(
@@ -370,31 +555,30 @@ export const ScreenView = memo(function ScreenView({
       current.x = pt.x;
       current.y = pt.y;
       const gesture = gestureRef.current;
-      const direct = modeRef.current === 'screen' && enabledRef.current;
 
       switch (gesture.kind) {
         case 'pending': {
           if (gesture.id !== event.pointerId) return;
-          if (!direct) return;
-          const info = pendingStartRef.current;
-          if (!info) return;
-          const dist = Math.hypot(pt.x - info.x, pt.y - info.y);
-          const elapsed = performance.now() - gesture.startT;
-          if (dist > DRAG_START_MOVE || elapsed > DRAG_START_MS) {
-            const norm = toClampedNorm(pt.x, pt.y);
-            if (norm) {
-              sendRef.current({ kind: 'move_abs', x: norm.x, y: norm.y });
-              sendRef.current({ kind: 'button', button: 'left', action: 'down' });
-              dragPosRef.current = norm;
-              gestureRef.current = { kind: 'drag', id: event.pointerId };
-            } else {
-              gestureRef.current = { kind: 'none' };
-            }
+          if (!enabledRef.current) return;
+          const start = pendingStartRef.current;
+          if (!start) return;
+          const dist = Math.hypot(pt.x - start.x, pt.y - start.y);
+          if (dist <= DRAG_START_MOVE) return;
+          clearLongPress();
+          lastTapRef.current = { t: 0, x: 0, y: 0 };
+          const norm = toClampedNorm(pt.x, pt.y);
+          if (!norm) {
+            gestureRef.current = { kind: 'suppress' };
+            return;
           }
+          sendRef.current({ kind: 'move_abs', x: norm.x, y: norm.y });
+          sendRef.current({ kind: 'button', button: 'left', action: 'down' });
+          dragPosRef.current = norm;
+          gestureRef.current = { kind: 'drag', id: event.pointerId };
           return;
         }
         case 'drag': {
-          if (gesture.id !== event.pointerId) return;
+          if (gesture.id !== event.pointerId || !enabledRef.current) return;
           const norm = toClampedNorm(pt.x, pt.y);
           if (norm) {
             dragPosRef.current = norm;
@@ -415,44 +599,15 @@ export const ScreenView = memo(function ScreenView({
         }
         case 'pinch': {
           if (event.pointerId !== gesture.idA && event.pointerId !== gesture.idB) return;
-          const a = pointers.get(gesture.idA);
-          const b = pointers.get(gesture.idB);
-          if (!a || !b) return;
-          const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
-          const midX = (a.x + b.x) / 2;
-          const midY = (a.y + b.y) / 2;
-          const start = gesture.startView;
-          const s2 = clamp((start.s * dist) / gesture.startDist, MIN_SCALE, MAX_SCALE);
-          const bx = (gesture.startMidX - start.tx) / start.s;
-          const by = (gesture.startMidY - start.ty) / start.s;
-          applyView({ s: s2, tx: midX - s2 * bx, ty: midY - s2 * by });
-          if (
-            Math.abs(dist - gesture.startDist) > 10 ||
-            Math.hypot(midX - gesture.startMidX, midY - gesture.startMidY) > 10
-          ) {
-            gesture.moved = true;
-          }
+          // Positions are updated above; the frame-batched processor applies zoom/pan/wheel.
+          if (pointers.has(gesture.idA) && pointers.has(gesture.idB)) schedulePinchFrame();
           return;
         }
         default:
           return;
       }
     },
-    [applyView, scheduleDragMove, toClampedNorm, viewportPoint],
-  );
-
-  const pendingStartRef = useRef<{ x: number; y: number } | null>(null);
-
-  const onPointerDownWithOrigin = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      onPointerDown(event);
-      const pt = viewportPoint(event.clientX, event.clientY);
-      const gesture = gestureRef.current;
-      if (gesture.kind === 'pending') {
-        pendingStartRef.current = { x: pt.x, y: pt.y };
-      }
-    },
-    [onPointerDown, viewportPoint],
+    [applyView, clearLongPress, scheduleDragMove, schedulePinchFrame, toClampedNorm, viewportPoint],
   );
 
   const finishPointer = useCallback(
@@ -468,20 +623,30 @@ export const ScreenView = memo(function ScreenView({
       pointers.delete(event.pointerId);
       const gesture = gestureRef.current;
       const now = performance.now();
-      const direct = modeRef.current === 'screen' && enabledRef.current;
+      const direct = enabledRef.current;
 
       switch (gesture.kind) {
         case 'pending': {
           if (gesture.id !== event.pointerId) return;
-          const info = pendingStartRef.current;
+          clearLongPress();
+          const start = pendingStartRef.current;
+          pendingStartRef.current = null;
           const elapsed = now - gesture.startT;
-          const dist = info ? Math.hypot(pt.x - info.x, pt.y - info.y) : 999;
+          const dist = start ? Math.hypot(pt.x - start.x, pt.y - start.y) : Number.POSITIVE_INFINITY;
           gestureRef.current = { kind: 'none' };
-          if (!cancelled && direct && dist < TAP_MOVE && elapsed < TAP_MS) {
+          if (!cancelled && direct && start && dist < TAP_MOVE && elapsed < LONG_PRESS_MS) {
             const norm = toClampedNorm(pt.x, pt.y);
             if (norm) {
               sendRef.current({ kind: 'move_abs', x: norm.x, y: norm.y });
               sendRef.current({ kind: 'button', button: 'left', action: 'click' });
+              const last = lastTapRef.current;
+              const isDouble = now - last.t < DOUBLE_TAP_MS && Math.hypot(pt.x - last.x, pt.y - last.y) < DOUBLE_TAP_DIST;
+              if (isDouble) {
+                lastTapRef.current = { t: 0, x: 0, y: 0 };
+                toggleDoubleTapZoom(pt.x, pt.y);
+              } else {
+                lastTapRef.current = { t: now, x: pt.x, y: pt.y };
+              }
             }
           }
           return;
@@ -505,17 +670,12 @@ export const ScreenView = memo(function ScreenView({
           }
           gestureRef.current = { kind: 'none' };
           const elapsed = now - gesture.startT;
-          if (!cancelled && gesture.totalMove < TAP_MOVE && elapsed < TAP_MS) {
-            if (direct) return;
-            const lastTap = lastTapRef.current;
-            const isDouble = now - lastTap.t < 320 && Math.hypot(pt.x - lastTap.x, pt.y - lastTap.y) < 28;
+          if (!cancelled && gesture.totalMove < TAP_MOVE && elapsed < LONG_PRESS_MS) {
+            const last = lastTapRef.current;
+            const isDouble = now - last.t < DOUBLE_TAP_MS && Math.hypot(pt.x - last.x, pt.y - last.y) < DOUBLE_TAP_DIST;
             if (isDouble) {
               lastTapRef.current = { t: 0, x: 0, y: 0 };
-              if (viewRef.current.s > 1.05) {
-                applyView({ s: 1, tx: 0, ty: 0 });
-              } else {
-                zoomAt(pt.x, pt.y, 2);
-              }
+              toggleDoubleTapZoom(pt.x, pt.y);
             } else {
               lastTapRef.current = { t: now, x: pt.x, y: pt.y };
             }
@@ -525,9 +685,11 @@ export const ScreenView = memo(function ScreenView({
         case 'pinch': {
           if (pointers.size >= 2) return;
           if (pointers.size > 0) return; // wait for the remaining finger
+          cancelPinchFrame();
           const elapsed = now - gesture.startT;
+          const moved = gesture.moved || gesture.zooming;
           gestureRef.current = { kind: 'none' };
-          if (!cancelled && direct && !gesture.moved && elapsed < TAP_MS) {
+          if (!cancelled && direct && !moved && elapsed < TWO_FINGER_TAP_MS) {
             const norm = toClampedNorm(gesture.startMidX, gesture.startMidY);
             if (norm) {
               sendRef.current({ kind: 'move_abs', x: norm.x, y: norm.y });
@@ -544,7 +706,7 @@ export const ScreenView = memo(function ScreenView({
           return;
       }
     },
-    [applyView, cancelDragFrame, toClampedNorm, viewportPoint, zoomAt],
+    [cancelDragFrame, cancelPinchFrame, clearLongPress, toClampedNorm, toggleDoubleTapZoom, viewportPoint],
   );
 
   const onPointerUp = useCallback(
@@ -558,13 +720,13 @@ export const ScreenView = memo(function ScreenView({
 
   const onDoubleClick = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
-      // Mouse convenience on desktop browsers; touch uses the tap tracker.
-      if (modeRef.current === 'screen' && enabledRef.current) return;
+      // Direct control handles double-tap itself (each tap clicks + toggles zoom);
+      // this is only for view-only (controls disabled) mouse use.
+      if (enabledRef.current) return;
       const pt = viewportPoint(event.clientX, event.clientY);
-      if (viewRef.current.s > 1.05) applyView({ s: 1, tx: 0, ty: 0 });
-      else zoomAt(pt.x, pt.y, 2);
+      toggleDoubleTapZoom(pt.x, pt.y);
     },
-    [applyView, viewportPoint, zoomAt],
+    [toggleDoubleTapZoom, viewportPoint],
   );
 
   /* ---- derived render data ---- */
@@ -580,8 +742,7 @@ export const ScreenView = memo(function ScreenView({
     <div
       ref={viewportRef}
       className={`screen-viewport ${zoomed ? 'is-zoomed' : ''}`}
-      data-mode={mode}
-      onPointerDown={onPointerDownWithOrigin}
+      onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerCancel}
@@ -605,7 +766,7 @@ export const ScreenView = memo(function ScreenView({
               if (!f || typeof performance === 'undefined') return;
               const nowMs = performance.now();
               // Throttle the title update to ~1×/s: a state update on every frame
-              // would add a second React render per frame at 60 fps.
+              // would add a second React render per frame.
               if (nowMs - decodeUpdateRef.current < 1000) return;
               decodeUpdateRef.current = nowMs;
               setDecodeMs(Math.max(0, Math.round(nowMs - f.receivedAt)));
@@ -634,6 +795,12 @@ export const ScreenView = memo(function ScreenView({
           <span>{frame?.header.q ?? 0}%</span>
           <span className="chip-sep">·</span>
           <span className="chip-dim">{frame?.header.w}×{frame?.header.h}</span>
+          {rttMs !== null ? (
+            <>
+              <span className="chip-sep chip-rtt-sep">·</span>
+              <span className="chip-rtt">{rttMs} мс</span>
+            </>
+          ) : null}
         </div>
       ) : null}
 
@@ -661,6 +828,12 @@ export const ScreenView = memo(function ScreenView({
           )}
           <span>{zoomed ? `Сбросить · ${view.s.toFixed(1)}×` : 'Увеличить'}</span>
         </button>
+      ) : null}
+
+      {hasFrame && live && !stale ? (
+        <div className="screen-gesture-hint" aria-hidden="true">
+          Касание — клик · удерживайте — ПКМ · ведите — перетаскивание · 2 пальца — прокрутка/масштаб
+        </div>
       ) : null}
 
       {stale ? (

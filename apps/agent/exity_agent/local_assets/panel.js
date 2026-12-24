@@ -4,14 +4,16 @@
   const token = new URLSearchParams(window.location.search).get("token") || "";
   const $ = (id) => document.getElementById(id);
   let state = null;
-  let formInitialized = false;
+  let workspaceInitialized = false;
 let pairing = null;
 let publicUrlValue = "";
   let timerHandle = null;
   let toastTimer = null;
   let revokeArmedUntil = 0;
   let pollInFlight = false;
-  let settingsDirty = false;
+  let workspaceDirty = false;
+  let providersSignature = "";
+  let editingProviderId = "";
 
   async function api(path, options = {}) {
     const headers = Object.assign({ "X-Exity-Token": token }, options.body ? { "Content-Type": "application/json" } : {});
@@ -75,6 +77,7 @@ let publicUrlValue = "";
     setChip("chip-remote", remote ? "ok" : "warn", remote ? "включён" : "выключен");
     setChip("chip-phone", phones > 0 ? "ok" : "", phones > 0 ? String(phones) : "нет");
     setChip("chip-ai", ai.configured ? "ok" : "warn", ai.configured ? "готов" : "не настроен");
+    $("chip-ai").title = (ai.provider || "AI") + (ai.model ? " · " + ai.model : "");
 
     $("remote-toggle").setAttribute("aria-checked", remote ? "true" : "false");
     $("remote-toggle").disabled = false;
@@ -120,18 +123,17 @@ let publicUrlValue = "";
     badge.classList.toggle("ok", !!ai.configured);
     badge.classList.toggle("warn", !ai.configured);
 
-    if (!formInitialized) {
-      $("deepseek-model").value = ai.model || "deepseek-chat";
+    $("ai-active-summary").textContent = ai.provider
+      ? "Активный провайдер: " + ai.provider + (ai.model ? " · модель " + ai.model : "") +
+        (ai.configured ? "" : " (не настроен — укажите API-ключ для публичного сервиса или локальный адрес)") +
+        ". Подключайте любые OpenAI-совместимые нейросети: DeepSeek, OpenAI, OpenRouter, Groq, Together, а также локальные Ollama / LM Studio / vLLM по IP."
+      : "Подключайте любые OpenAI-совместимые нейросети: DeepSeek, OpenAI, OpenRouter, Groq, Together, а также локальные Ollama / LM Studio / vLLM по IP в вашей сети.";
+    renderProviders(Array.isArray(ai.providers) ? ai.providers : []);
+    if (!workspaceInitialized) {
       $("workspace-dir").value = ai.workspace || "";
-      const keyInput = $("deepseek-key");
-      keyInput.placeholder = ai.configured ? "Ключ сохранён — оставьте поле пустым, чтобы не менять" : "sk-…";
-      formInitialized = true;
-    } else if (!settingsDirty) {
+      workspaceInitialized = true;
+    } else if (!workspaceDirty) {
       if (document.activeElement !== $("workspace-dir")) $("workspace-dir").value = ai.workspace || $("workspace-dir").value;
-      if (document.activeElement !== $("deepseek-model")) $("deepseek-model").value = ai.model || $("deepseek-model").value;
-    }
-    if (ai.configured) {
-      $("deepseek-key").placeholder = "Ключ сохранён — оставьте поле пустым, чтобы не менять";
     }
 
     if (pairingState.active && pairingState.url && pairingState.qrDataUrl) {
@@ -323,39 +325,290 @@ let publicUrlValue = "";
     }
   }
 
+  function providerButton(label, onClick, extraClass) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-small btn-ghost" + (extraClass ? " " + extraClass : "");
+    button.textContent = label;
+    button.addEventListener("click", onClick);
+    return button;
+  }
+
+  function renderProviders(providers) {
+    const signature = JSON.stringify(providers.map((p) => [
+      p.id, p.name, p.baseUrl, p.model, !!p.hasKey, !!p.active, !!p.configured, !!p.local,
+    ]));
+    if (editingProviderId && !providers.some((p) => p.id === editingProviderId)) resetProviderForm();
+    if (signature === providersSignature) return;
+    providersSignature = signature;
+    const list = $("ai-providers-list");
+    list.textContent = "";
+    if (!providers.length) {
+      const li = document.createElement("li");
+      li.className = "audit-empty";
+      li.textContent = "Провайдеры пока не добавлены.";
+      list.appendChild(li);
+      return;
+    }
+    for (const provider of providers) {
+      const li = document.createElement("li");
+      li.className = "audit-item";
+      li.style.gridTemplateColumns = "minmax(0, 1fr)";
+      li.style.gap = "8px";
+
+      const head = document.createElement("div");
+      head.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+      const name = document.createElement("strong");
+      name.textContent = provider.name || provider.id || "AI";
+      head.appendChild(name);
+      if (provider.active) {
+        const activeBadge = document.createElement("span");
+        activeBadge.className = "badge ok";
+        activeBadge.textContent = "активный";
+        head.appendChild(activeBadge);
+      }
+      if (provider.hasKey) {
+        const keyBadge = document.createElement("span");
+        keyBadge.className = "badge";
+        keyBadge.textContent = "ключ сохранён";
+        head.appendChild(keyBadge);
+      } else if (provider.local) {
+        const localBadge = document.createElement("span");
+        localBadge.className = "badge";
+        localBadge.textContent = "локальный, без ключа";
+        head.appendChild(localBadge);
+      }
+      if (!provider.configured) {
+        const notBadge = document.createElement("span");
+        notBadge.className = "badge warn";
+        notBadge.textContent = "не настроен";
+        head.appendChild(notBadge);
+      }
+      li.appendChild(head);
+
+      const meta = document.createElement("div");
+      meta.className = "audit-summary";
+      meta.textContent = (provider.model || "—") + " · " + (provider.baseUrl || "—");
+      li.appendChild(meta);
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;";
+      if (!provider.active) actions.appendChild(providerButton("Сделать активным", () => onActivateProvider(provider)));
+      actions.appendChild(providerButton("Проверить", () => onTestProvider(provider)));
+      actions.appendChild(providerButton("Изменить", () => startEditProvider(provider)));
+      actions.appendChild(providerButton("Удалить", () => onDeleteProvider(provider), "danger-ghost"));
+      li.appendChild(actions);
+
+      list.appendChild(li);
+    }
+  }
+
+  function startEditProvider(provider) {
+    editingProviderId = provider.id;
+    $("ai-provider-id").value = provider.id;
+    $("ai-provider-name").value = provider.name || "";
+    $("ai-provider-url").value = provider.baseUrl || "";
+    $("ai-provider-model").value = provider.model || "";
+    $("ai-provider-key").value = "";
+    $("ai-provider-key").placeholder = provider.hasKey
+      ? "Ключ сохранён — оставьте пустым, чтобы не менять"
+      : (provider.local ? "Локальный сервер — можно оставить пустым" : "sk-…");
+    $("ai-form-title").textContent = "Изменить провайдера: " + (provider.name || provider.id);
+    $("ai-save-button").textContent = "Сохранить";
+    $("ai-cancel-edit").classList.remove("hidden");
+    $("ai-clear-key").checked = false;
+    $("ai-clear-key-row").classList.toggle("hidden", !provider.hasKey);
+    $("ai-test-result").classList.add("hidden");
+    $("settings-hint").textContent = "";
+    $("settings-hint").className = "form-hint";
+    $("ai-provider-name").focus();
+  }
+
+  function resetProviderForm() {
+    editingProviderId = "";
+    $("ai-provider-id").value = "";
+    $("ai-provider-name").value = "";
+    $("ai-provider-url").value = "";
+    $("ai-provider-model").value = "";
+    $("ai-provider-key").value = "";
+    $("ai-provider-key").placeholder = "sk-… (для локальных серверов можно пусто)";
+    $("ai-form-title").textContent = "Добавить провайдера";
+    $("ai-save-button").textContent = "Добавить и сделать активным";
+    $("ai-cancel-edit").classList.add("hidden");
+    $("ai-clear-key-row").classList.add("hidden");
+    $("ai-clear-key").checked = false;
+  }
+
+  function showTestResult(result, label) {
+    const box = $("ai-test-result");
+    box.classList.remove("hidden");
+    box.className = "alert";
+    box.style.color = "";
+    box.style.borderColor = "";
+    box.style.background = "";
+    const prefix = label ? "Проверка «" + label + "»: " : "Проверка: ";
+    if (result && result.ok) {
+      const models = Array.isArray(result.models) ? result.models : [];
+      box.textContent = prefix + "подключение успешно" +
+        (models.length ? ". Модели: " + models.join(", ") : ". Сервер ответил, список моделей пуст.");
+      box.style.color = "#b9f7cf";
+      box.style.borderColor = "rgba(110, 240, 160, 0.3)";
+      box.style.background = "rgba(110, 240, 160, 0.08)";
+    } else {
+      box.textContent = prefix + "не удалось подключиться — " + ((result && result.error) || "неизвестная ошибка");
+      box.classList.add("error");
+    }
+  }
+
   async function onSaveSettings(event) {
     event.preventDefault();
     const hint = $("settings-hint");
-    const button = $("save-settings-button");
+    const button = $("ai-save-button");
     hint.textContent = "";
     hint.className = "form-hint";
-    const apiKey = $("deepseek-key").value.trim();
-    const model = $("deepseek-model").value.trim();
-    const workspace = $("workspace-dir").value.trim();
-    const payload = {};
-    if (apiKey) payload.deepseekApiKey = apiKey;
-    if (model) payload.deepseekModel = model;
-    if (workspace) payload.workspaceDir = workspace;
-    if (!Object.keys(payload).length) {
-      hint.textContent = "Нет изменений для сохранения.";
+    const id = $("ai-provider-id").value.trim();
+    const name = $("ai-provider-name").value.trim();
+    const baseUrl = $("ai-provider-url").value.trim();
+    const model = $("ai-provider-model").value.trim();
+    const apiKey = $("ai-provider-key").value.trim();
+    const clearKey = $("ai-clear-key").checked;
+    if (!baseUrl) {
+      hint.textContent = "Укажите адрес API (IP или URL).";
       hint.classList.add("err");
       return;
     }
+    if (!model) {
+      hint.textContent = "Укажите модель.";
+      hint.classList.add("err");
+      return;
+    }
+    const payload = { name: name, baseUrl: baseUrl, model: model };
+    if (apiKey) payload.apiKey = apiKey;
     button.disabled = true;
     try {
-      await api("/api/settings", { method: "POST", body: payload });
-      $("deepseek-key").value = "";
-      settingsDirty = false;
-      hint.textContent = "Настройки сохранены";
+      if (id) {
+        payload.id = id;
+        if (clearKey) payload.clearApiKey = true;
+        await api("/api/ai/providers/update", { method: "POST", body: payload });
+        toast("Провайдер сохранён");
+      } else {
+        payload.activate = true;
+        await api("/api/ai/providers", { method: "POST", body: payload });
+        toast("Провайдер добавлен и сделан активным");
+      }
+      resetProviderForm();
+      hint.textContent = "Сохранено";
       hint.classList.add("ok");
-      toast("Настройки DeepSeek сохранены");
-      await refreshState();
+      renderState(await api("/api/state"));
       loadAudit();
     } catch (err) {
-      hint.textContent = err.message || "Не удалось сохранить настройки";
+      hint.textContent = err.message || "Не удалось сохранить провайдера";
       hint.classList.add("err");
     } finally {
       button.disabled = false;
+    }
+  }
+
+  async function onSaveWorkspace(event) {
+    event.preventDefault();
+    const hint = $("workspace-hint");
+    hint.textContent = "";
+    hint.className = "form-hint";
+    const workspace = $("workspace-dir").value.trim();
+    if (!workspace) {
+      hint.textContent = "Укажите рабочую папку.";
+      hint.classList.add("err");
+      return;
+    }
+    const button = $("save-workspace-button");
+    button.disabled = true;
+    try {
+      await api("/api/settings", { method: "POST", body: { workspaceDir: workspace } });
+      workspaceDirty = false;
+      hint.textContent = "Сохранено";
+      hint.classList.add("ok");
+      toast("Рабочая папка сохранена");
+      renderState(await api("/api/state"));
+      loadAudit();
+    } catch (err) {
+      hint.textContent = err.message || "Не удалось сохранить рабочую папку";
+      hint.classList.add("err");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function onActivateProvider(provider) {
+    try {
+      await api("/api/ai/providers/activate", { method: "POST", body: { id: provider.id } });
+      toast("Активный провайдер: " + (provider.name || provider.id));
+      $("ai-test-result").classList.add("hidden");
+      renderState(await api("/api/state"));
+      loadAudit();
+    } catch (err) {
+      toast(err.message || "Не удалось переключить провайдера", "error");
+    }
+  }
+
+  async function onDeleteProvider(provider) {
+    const label = provider.name || provider.id;
+    if (!window.confirm("Удалить провайдера «" + label + "»?")) return;
+    try {
+      await api("/api/ai/providers/delete", { method: "POST", body: { id: provider.id } });
+      if (editingProviderId === provider.id) resetProviderForm();
+      toast("Провайдер удалён");
+      $("ai-test-result").classList.add("hidden");
+      renderState(await api("/api/state"));
+      loadAudit();
+    } catch (err) {
+      toast(err.message || "Не удалось удалить провайдера", "error");
+    }
+  }
+
+  async function onTestProvider(provider) {
+    const label = provider.name || provider.baseUrl || provider.id;
+    const box = $("ai-test-result");
+    box.classList.remove("hidden");
+    box.className = "alert";
+    box.style.color = "";
+    box.style.borderColor = "";
+    box.style.background = "";
+    box.textContent = "Проверяю подключение «" + label + "»…";
+    try {
+      const result = await api("/api/ai/providers/test", { method: "POST", body: { id: provider.id } });
+      showTestResult(result, label);
+      loadAudit();
+    } catch (err) {
+      showTestResult({ ok: false, error: err.message || "ошибка запроса" }, label);
+    }
+  }
+
+  async function onTestForm() {
+    const id = $("ai-provider-id").value.trim();
+    const baseUrl = $("ai-provider-url").value.trim();
+    const apiKey = $("ai-provider-key").value.trim();
+    const label = $("ai-provider-name").value.trim() || baseUrl || id;
+    if (!baseUrl && !id) {
+      showTestResult({ ok: false, error: "Укажите адрес API (IP или URL)." }, "");
+      return;
+    }
+    const payload = {};
+    if (id) payload.id = id;
+    if (baseUrl) payload.baseUrl = baseUrl;
+    if (apiKey) payload.apiKey = apiKey;
+    const button = $("ai-test-button");
+    const oldText = button.textContent;
+    button.disabled = true;
+    button.textContent = "Проверяю…";
+    try {
+      const result = await api("/api/ai/providers/test", { method: "POST", body: payload });
+      showTestResult(result, label);
+      loadAudit();
+    } catch (err) {
+      showTestResult({ ok: false, error: err.message || "ошибка запроса" }, label);
+    } finally {
+      button.disabled = false;
+      button.textContent = oldText;
     }
   }
 
@@ -405,10 +658,15 @@ let publicUrlValue = "";
     $("remote-toggle").addEventListener("click", onRemoteToggle);
     $("revoke-button").addEventListener("click", onRevoke);
     $("settings-form").addEventListener("submit", onSaveSettings);
+    $("workspace-form").addEventListener("submit", onSaveWorkspace);
+    $("ai-cancel-edit").addEventListener("click", () => {
+      resetProviderForm();
+      $("settings-hint").textContent = "";
+      $("settings-hint").className = "form-hint";
+    });
+    $("ai-test-button").addEventListener("click", onTestForm);
     $("audit-refresh").addEventListener("click", loadAudit);
-    for (const id of ["deepseek-key", "deepseek-model", "workspace-dir"]) {
-      $(id).addEventListener("input", () => { settingsDirty = true; });
-    }
+    $("workspace-dir").addEventListener("input", () => { workspaceDirty = true; });
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) { refreshState(); }
     });

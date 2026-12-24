@@ -1,6 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, Gauge, Hand, MousePointer2 } from 'lucide-react';
-import { aspectOf } from '../lib/format';
+import { useEffect, useRef, useState } from 'react';
 import {
   createStreamWatchdog,
   STREAM_FEEDBACK_MS,
@@ -13,47 +11,27 @@ import { newRequestId } from '../lib/utils';
 import { useExity } from '../state/ExityProvider';
 import { streamStore } from '../state/streamStore';
 import { ControlDock } from './desktop/ControlDock';
-import { ScreenView, type DesktopMode, type PlaceholderKind } from './desktop/ScreenView';
-import { Touchpad } from './desktop/Touchpad';
+import { ScreenView, type PlaceholderKind } from './desktop/ScreenView';
 
 interface DesktopTabProps {
   active: boolean;
 }
 
-const MODES: { key: DesktopMode; label: string; icon: typeof MousePointer2 }[] = [
-  { key: 'touchpad', label: 'Тачпад', icon: MousePointer2 },
-  { key: 'screen', label: 'Экран', icon: Hand },
-  { key: 'view', label: 'Просмотр', icon: Eye },
-];
-
-const MODE_STORAGE_KEY = 'exity.desktop.mode';
 const WATCHDOG_TICK_MS = 1000;
 
-function loadMode(): DesktopMode {
-  try {
-    const value = localStorage.getItem(MODE_STORAGE_KEY);
-    if (value === 'touchpad' || value === 'screen' || value === 'view') return value;
-  } catch {
-    /* ignore */
-  }
-  return 'touchpad';
-}
-
 /**
- * Tab 1 — Desktop: live screen stream (requested only while this tab is active),
- * three control modes, virtual touchpad, virtual mouse/keyboard dock.
+ * Tab 1 — Desktop: live screen stream (requested only while this tab is active)
+ * with direct-touch control on the image itself (tap = LMB, drag = LMB drag,
+ * hold = RMB, two fingers = scroll/pinch/pan, zoom button) plus the virtual
+ * mouse/keyboard dock. There is no touchpad and no mode switcher: the screen
+ * is the single controller and takes all available height.
  */
 export function DesktopTab({ active }: DesktopTabProps) {
   const { state, enabled: controlsEnabled, send, sendInput } = useExity();
-  const [mode, setMode] = useState<DesktopMode>(loadMode);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
 
-  const screenRef = useRef(state.screen);
-  screenRef.current = state.screen;
   const rttRef = useRef(state.rttMs);
   rttRef.current = state.rttMs;
-  const activeRef = useRef(active);
-  activeRef.current = active;
 
   const streaming =
     active && state.connection === 'connected' && state.agentOnline && state.remoteEnabled;
@@ -70,7 +48,7 @@ export function DesktopTab({ active }: DesktopTabProps) {
     let feedbackTimer: number | null = null;
     let watchdogTimer: number | null = null;
     let watchdog: StreamWatchdog | null = null;
-    // The quick tunnel has a tight bandwidth budget (~1.3 MB/s); LAN is fast.
+    // The quick tunnel has a tight bandwidth budget; LAN is fast.
     // Pick the profile once per stream start from the page origin.
     const profile = streamProfile(
       window.location.hostname,
@@ -78,7 +56,7 @@ export function DesktopTab({ active }: DesktopTabProps) {
       window.devicePixelRatio || 1,
     );
 
-    /** Sends `stream_start` with the current best settings (also used to recover a stalled stream). */
+    /** Sends `stream_start` with the stable 30 FPS profile (also used to recover a stalled stream). */
     const requestStream = () => {
       if (cancelled || !streamOn) return;
       // Every stream_start (initial request and watchdog restart) begins a new
@@ -180,17 +158,6 @@ export function DesktopTab({ active }: DesktopTabProps) {
     if (!controlsEnabled) setKeyboardOpen(false);
   }, [controlsEnabled]);
 
-  const changeMode = useCallback((next: DesktopMode) => {
-    setMode(next);
-    try {
-      localStorage.setItem(MODE_STORAGE_KEY, next);
-    } catch {
-      /* ignore quota / privacy mode */
-    }
-  }, []);
-
-  const aspect = useMemo(() => aspectOf(state.screen.width, state.screen.height), [state.screen.width, state.screen.height]);
-
   /* ---- placeholder when the stream cannot run ---- */
   let placeholderKind: PlaceholderKind | null = null;
   let placeholderTitle = '';
@@ -218,59 +185,16 @@ export function DesktopTab({ active }: DesktopTabProps) {
       hidden={!active}
       aria-hidden={!active}
     >
-      <div className="desktop-topbar">
-        <div className="segmented" role="group" aria-label="Режим управления">
-          {MODES.map((item) => {
-            const Icon = item.icon;
-            const selected = mode === item.key;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                className={`seg-btn ${selected ? 'is-active' : ''}`}
-                aria-pressed={selected}
-                onClick={() => changeMode(item.key)}
-              >
-                <Icon size={15} strokeWidth={2.2} aria-hidden="true" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-        <span className="meta-chip" title="Задержка соединения (ping → pong)">
-          <Gauge size={13} strokeWidth={2.2} aria-hidden="true" />
-          {state.rttMs !== null ? `${state.rttMs} мс` : '—'}
-        </span>
-      </div>
-
       <div className="desktop-body">
         <ScreenView
-          mode={mode}
           live={streaming}
           enabled={controlsEnabled}
           sendInput={sendInput}
+          rttMs={state.rttMs}
           placeholderKind={placeholderKind}
           placeholderTitle={placeholderTitle}
           placeholderHint={placeholderHint}
         />
-
-        {mode === 'touchpad' && !keyboardOpen ? (
-          <Touchpad enabled={controlsEnabled} aspect={aspect} sendInput={sendInput} />
-        ) : null}
-
-        {mode === 'screen' && !keyboardOpen ? (
-          <div className="desktop-tip">
-            <Hand size={14} strokeWidth={2.2} aria-hidden="true" />
-            Касание — клик · удерживайте и ведите — перетаскивание · два пальца — масштаб · касание двумя пальцами — ПКМ
-          </div>
-        ) : null}
-
-        {mode === 'view' && !keyboardOpen ? (
-          <div className="desktop-tip">
-            <Eye size={14} strokeWidth={2.2} aria-hidden="true" />
-            Режим просмотра: ввод не отправляется. Щипок — масштаб, двойное касание или кнопка в углу экрана — 1× ↔ 2×.
-          </div>
-        ) : null}
       </div>
 
       <ControlDock

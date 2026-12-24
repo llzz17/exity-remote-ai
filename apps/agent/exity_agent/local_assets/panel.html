@@ -31,7 +31,7 @@
       <span class="chip" id="chip-relay"><span class="dot"></span><span class="chip-label">Relay</span><span class="chip-value">…</span></span>
       <span class="chip" id="chip-remote"><span class="dot"></span><span class="chip-label">Доступ</span><span class="chip-value">…</span></span>
       <span class="chip" id="chip-phone"><span class="dot"></span><span class="chip-label">Телефон</span><span class="chip-value">…</span></span>
-      <span class="chip" id="chip-ai"><span class="dot"></span><span class="chip-label">DeepSeek</span><span class="chip-value">…</span></span>
+      <span class="chip" id="chip-ai"><span class="dot"></span><span class="chip-label">AI</span><span class="chip-value">…</span></span>
     </div>
   </header>
 
@@ -39,7 +39,7 @@
     <section class="card hero-card">
       <div class="eyebrow"><span class="dot dot-lime"></span>Подключение телефона</div>
       <h1>Ваш компьютер —<br><span>в кармане.</span></h1>
-      <p class="lead">Экран рабочего стола, тачпад, клавиатура, файлы и DeepSeek AI, который выполняет задачи прямо на этом ПК. Подключение идёт только исходящим защищённым каналом — компьютер не открывает порты в интернет.</p>
+      <p class="lead">Экран рабочего стола, тачпад, клавиатура, файлы и AI (DeepSeek, OpenAI-совместимые и локальные нейросети), который выполняет задачи прямо на этом ПК. Подключение идёт только исходящим защищённым каналом — компьютер не открывает порты в интернет.</p>
 
       <button type="button" class="btn btn-primary btn-hero" id="pairing-button">
         <span class="btn-icon" aria-hidden="true">
@@ -127,29 +127,62 @@
         <div class="card-head">
           <div>
             <div class="eyebrow"><span class="dot dot-lime"></span>AI Assistant</div>
-            <h2>DeepSeek</h2>
+            <h2>AI-провайдеры (нейросети)</h2>
           </div>
           <span class="badge" id="ai-badge">не настроен</span>
         </div>
+        <p class="muted" id="ai-active-summary">Подключайте любые OpenAI-совместимые нейросети: DeepSeek, OpenAI, OpenRouter, Groq, Together, а также локальные Ollama / LM Studio / vLLM по IP в вашей сети. Активный провайдер используется для задач AI.</p>
+
+        <ul class="audit-list" id="ai-providers-list" style="margin-bottom: 14px;">
+          <li class="audit-empty">Загружаю провайдеров…</li>
+        </ul>
+
         <form id="settings-form" autocomplete="off" novalidate>
+          <div class="eyebrow" id="ai-form-title" style="margin-bottom: 8px;">Добавить провайдера</div>
+          <input type="hidden" id="ai-provider-id" value="">
           <label class="field">
-            <span>API-ключ DeepSeek</span>
-            <input type="password" id="deepseek-key" name="deepseek-key" placeholder="sk-…" autocomplete="new-password" spellcheck="false">
-            <small>Ключ хранится только на этом компьютере в зашифрованном виде (Windows DPAPI) и никогда не передаётся на телефон или relay. Пустое поле — оставить текущий ключ.</small>
+            <span>Название</span>
+            <input type="text" id="ai-provider-name" name="ai-provider-name" maxlength="60" placeholder="DeepSeek / OpenAI / Мой сервер" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>Адрес API (IP или URL)</span>
+            <input type="text" id="ai-provider-url" name="ai-provider-url" placeholder="https://api.deepseek.com" spellcheck="false" autocomplete="off">
+            <small>Примеры: DeepSeek <code>https://api.deepseek.com</code>, OpenAI <code>https://api.openai.com/v1</code>, OpenRouter <code>https://openrouter.ai/api/v1</code>, Groq <code>https://api.groq.com/openai/v1</code>, Together <code>https://api.together.xyz/v1</code>, Ollama <code>http://192.168.1.10:11434/v1</code>, LM Studio <code>http://192.168.1.10:1234/v1</code>, vLLM <code>http://192.168.1.10:8000/v1</code>. Можно без <code>http://</code> — добавим автоматически.</small>
           </label>
           <div class="field-row">
             <label class="field">
               <span>Модель</span>
-              <input type="text" id="deepseek-model" name="deepseek-model" placeholder="deepseek-chat" spellcheck="false">
+              <input type="text" id="ai-provider-model" name="ai-provider-model" maxlength="120" placeholder="deepseek-chat / gpt-4o-mini / llama3.1" spellcheck="false">
             </label>
             <label class="field">
-              <span>Рабочая папка AI</span>
-              <input type="text" id="workspace-dir" name="workspace-dir" placeholder="C:\Users\…\Documents\Exity AI Projects" spellcheck="false">
+              <span>API-ключ</span>
+              <input type="password" id="ai-provider-key" name="ai-provider-key" placeholder="sk-… (для локальных серверов можно пусто)" autocomplete="new-password" spellcheck="false">
             </label>
           </div>
-          <div class="form-actions">
-            <button type="submit" class="btn btn-primary" id="save-settings-button">Сохранить настройки</button>
+          <label class="field hidden" id="ai-clear-key-row" style="flex-direction: row; align-items: center; gap: 8px;">
+            <input type="checkbox" id="ai-clear-key" style="width: auto;">
+            <span style="font-weight: 500;">Очистить сохранённый API-ключ</span>
+          </label>
+          <p class="fine-print" id="ai-key-hint">Ключ хранится только на этом компьютере в зашифрованном виде (Windows DPAPI) и никогда не возвращается в панель, на телефон или relay. Для Ollama / LM Studio / vLLM без ключа оставьте поле пустым.</p>
+          <div class="form-actions" style="margin-top: 12px;">
+            <button type="submit" class="btn btn-primary" id="ai-save-button">Добавить и сделать активным</button>
+            <button type="button" class="btn btn-ghost btn-small hidden" id="ai-cancel-edit">Отмена</button>
+            <button type="button" class="btn btn-ghost btn-small" id="ai-test-button">Проверить подключение</button>
             <span class="form-hint" id="settings-hint"></span>
+          </div>
+        </form>
+        <div class="alert hidden" id="ai-test-result" role="status"></div>
+
+        <hr style="border: none; border-top: 1px solid var(--line); margin: 20px 0 14px;">
+
+        <form id="workspace-form" autocomplete="off" novalidate>
+          <label class="field">
+            <span>Рабочая папка AI</span>
+            <input type="text" id="workspace-dir" name="workspace-dir" placeholder="C:\Users\…\Documents\Exity AI Projects" spellcheck="false">
+          </label>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-ghost" id="save-workspace-button">Сохранить рабочую папку</button>
+            <span class="form-hint" id="workspace-hint"></span>
           </div>
         </form>
       </section>

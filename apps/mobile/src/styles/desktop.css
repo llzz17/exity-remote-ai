@@ -1,8 +1,7 @@
 /* ============================================================
-   Desktop tab: screen stream, touchpad, control dock
+   Desktop tab: full-screen stream (direct touch), control dock
    ============================================================ */
 
-.desktop-topbar,
 .desktop-body,
 .control-dock {
   width: 100%;
@@ -11,87 +10,12 @@
   margin-right: auto;
 }
 
-.desktop-topbar {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 2px 14px 8px;
-}
-
-.segmented {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 4px;
-  border-radius: 17px;
-  background: rgba(15, 18, 22, 0.82);
-  border: 1px solid var(--line);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
-  min-width: 0;
-}
-
-.seg-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-height: 44px;
-  padding: 0 10px;
-  border-radius: 13px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.005em;
-  white-space: nowrap;
-  transition:
-    color 0.2s ease,
-    background 0.22s ease,
-    transform 0.12s ease,
-    box-shadow 0.22s ease;
-}
-
-.seg-btn svg {
-  opacity: 0.85;
-}
-
-.seg-btn:active {
-  transform: scale(0.96);
-}
-
-.seg-btn.is-active {
-  color: #0b1004;
-  background: linear-gradient(180deg, #dcff70 0%, #c8ff3d 60%, #b8f52f 100%);
-  box-shadow:
-    0 8px 20px -8px rgba(200, 255, 61, 0.65),
-    inset 0 1px 0 rgba(255, 255, 255, 0.4);
-}
-
-.seg-btn.is-active svg {
-  opacity: 1;
-}
-
-@media (max-width: 374px) {
-  .desktop-topbar .meta-chip {
-    display: none;
-  }
-
-  .seg-btn {
-    padding: 0 8px;
-    font-size: 11.5px;
-  }
-}
-
 .desktop-body {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  padding: 0 12px 6px;
+  padding: 4px 10px 2px;
 }
 
 /* ------------------------------ screen view ------------------------------ */
@@ -114,9 +38,6 @@
   -webkit-touch-callout: none;
   -webkit-tap-highlight-color: transparent;
   contain: layout paint;
-}
-
-.screen-viewport[data-mode='screen'] {
   cursor: crosshair;
 }
 
@@ -258,6 +179,38 @@
   transform: scale(0.95);
 }
 
+.chip-rtt {
+  color: #cfe9ff;
+}
+
+@media (max-width: 360px) {
+  .chip-rtt,
+  .chip-rtt-sep {
+    display: none;
+  }
+}
+
+.screen-gesture-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  z-index: 4;
+  max-width: calc(100% - 24px);
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: rgba(8, 10, 12, 0.66);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: rgba(233, 238, 240, 0.86);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: center;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+
 .screen-stale {
   position: absolute;
   left: 50%;
@@ -342,407 +295,14 @@
   margin-top: 2px;
 }
 
-/* -------------------------------- touchpad -------------------------------- */
-
-.touchpad {
-  position: relative;
-  flex: none;
-  /* Smaller than before so the live screen gets more vertical space. */
-  height: clamp(140px, 23%, 210px);
-  border-radius: 24px;
-  background:
-    radial-gradient(120% 140% at 50% 0%, rgba(200, 255, 61, 0.075), transparent 56%),
-    linear-gradient(180deg, #101317 0%, #0a0c0f 100%);
-  border: 1px solid rgba(200, 255, 61, 0.24);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.05),
-    0 16px 40px rgba(0, 0, 0, 0.45);
-  overflow: hidden;
-  touch-action: none;
-  -webkit-user-select: none;
-  user-select: none;
-  -webkit-touch-callout: none;
-  -webkit-tap-highlight-color: transparent;
-  transition:
-    border-color 0.2s ease,
-    box-shadow 0.25s ease,
-    background 0.25s ease;
-}
-
-.touchpad[data-state='move'] {
-  border-color: rgba(200, 255, 61, 0.48);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.05),
-    0 16px 40px rgba(0, 0, 0, 0.45),
-    0 0 36px -12px rgba(200, 255, 61, 0.45);
-}
-
-.touchpad[data-state='drag'] {
-  border-color: var(--lime);
-  background:
-    radial-gradient(120% 140% at 50% 0%, rgba(200, 255, 61, 0.17), transparent 60%),
-    linear-gradient(180deg, #12160f 0%, #0a0c0a 100%);
-  box-shadow:
-    inset 0 0 44px rgba(200, 255, 61, 0.09),
-    0 0 42px -8px rgba(200, 255, 61, 0.55);
-}
-
-.touchpad[data-state='scroll'] {
-  border-color: rgba(95, 227, 255, 0.5);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.05),
-    0 16px 40px rgba(0, 0, 0, 0.45),
-    0 0 36px -12px rgba(95, 227, 255, 0.5);
-}
-
-.touchpad.is-disabled {
-  opacity: 0.58;
-  border-color: var(--line);
-}
-
-.touchpad-head {
-  position: relative;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 11px 13px 0;
-}
-
-.touchpad-head-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-
-.touchpad-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13.5px;
-  font-weight: 800;
-  letter-spacing: -0.005em;
-  color: var(--text);
-  white-space: nowrap;
-}
-
-.touchpad-glyph {
-  width: 27px;
-  height: 27px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 9px;
-  background: var(--lime-soft);
-  border: 1px solid var(--lime-line);
-  color: var(--lime);
-}
-
-.touchpad[data-state='scroll'] .touchpad-glyph {
-  background: var(--cyan-soft);
-  border-color: rgba(95, 227, 255, 0.3);
-  color: var(--cyan);
-}
-
-.touchpad-rec {
-  padding: 3px 6px;
-  border-radius: 6px;
-  background: var(--lime);
-  color: #0b1004;
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-  animation: ex-pulse 1.2s ease-in-out infinite;
-}
-
-.touchpad-hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.touchpad-hint svg {
-  color: var(--cyan);
-  opacity: 0.8;
-}
-
-@media (max-width: 374px) {
-  .touchpad-hint {
-    display: none;
-  }
-}
-
-.touchpad-sens-btn {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  min-height: 36px;
-  padding: 0 9px;
-  border-radius: 11px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid var(--line-strong);
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-  touch-action: manipulation;
-  transition:
-    background 0.18s ease,
-    border-color 0.18s ease,
-    color 0.18s ease,
-    transform 0.12s ease;
-}
-
-.touchpad-sens-btn svg {
-  color: var(--lime);
-}
-
-.touchpad-sens-btn:active {
-  transform: scale(0.96);
-}
-
-.touchpad-sens-btn.is-active {
-  background: rgba(200, 255, 61, 0.12);
-  border-color: var(--lime-line);
-  color: var(--lime);
-}
-
-/* Sensitivity panel: overlays the touchpad as a compact sheet. */
-.touchpad-controls {
-  position: absolute;
-  inset: 6px;
-  z-index: 6;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 4px;
-  padding: 8px 11px 9px;
-  border-radius: 18px;
-  background: rgba(8, 10, 12, 0.95);
-  border: 1px solid var(--lime-line);
-  box-shadow:
-    0 12px 30px rgba(0, 0, 0, 0.5),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  -webkit-backdrop-filter: blur(16px);
-  backdrop-filter: blur(16px);
-  touch-action: none;
-  animation: ex-fade 0.16s ease;
-}
-
-.touchpad-sens-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 28px;
-}
-
-.touchpad-sens-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 800;
-  color: var(--text);
-  white-space: nowrap;
-}
-
-.touchpad-sens-title svg {
-  color: var(--lime);
-}
-
-.touchpad-sens-readout {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--lime);
-  font-variant-numeric: tabular-nums;
-}
-
-.touchpad-sens-close {
-  flex: none;
-  width: 34px;
-  height: 34px;
-  margin-right: -4px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--muted);
-  touch-action: manipulation;
-}
-
-.touchpad-sens-close:active {
-  transform: scale(0.94);
-  color: var(--text);
-}
-
-.touchpad-sens-slider {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 100%;
-  height: 28px;
-  margin: 0;
-  background: transparent;
-  touch-action: none;
-  cursor: pointer;
-}
-
-.touchpad-sens-slider::-webkit-slider-runnable-track {
-  height: 6px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, rgba(95, 227, 255, 0.55), rgba(200, 255, 61, 0.85));
-  border: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.touchpad-sens-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 22px;
-  height: 22px;
-  margin-top: -9px;
-  border-radius: 50%;
-  background: #e9ffb0;
-  border: 2px solid #0b1004;
-  box-shadow: 0 0 12px rgba(200, 255, 61, 0.7);
-}
-
-.touchpad-sens-slider::-moz-range-track {
-  height: 6px;
-  border-radius: 999px;
-  background: rgba(200, 255, 61, 0.7);
-}
-
-.touchpad-sens-slider::-moz-range-thumb {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: #e9ffb0;
-  border: 2px solid #0b1004;
-}
-
-.touchpad-sens-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 32px;
-}
-
-.touchpad-sens-scale {
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--muted-2);
-  white-space: nowrap;
-}
-
-.touchpad-sens-reset {
-  min-height: 34px;
-  padding: 0 12px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid var(--line-strong);
-  color: var(--text);
-  font-size: 11.5px;
-  font-weight: 700;
-  white-space: nowrap;
-  touch-action: manipulation;
-  transition:
-    transform 0.12s ease,
-    background 0.18s ease,
-    border-color 0.18s ease;
-}
-
-.touchpad-sens-reset:active {
-  transform: scale(0.96);
-  background: rgba(200, 255, 61, 0.12);
-  border-color: var(--lime-line);
-}
-
-.touchpad-grid {
-  position: absolute;
-  inset: 0;
-  background-image: radial-gradient(rgba(255, 255, 255, 0.07) 1px, transparent 1px);
-  background-size: 22px 22px;
-  opacity: 0.55;
-  -webkit-mask-image: radial-gradient(92% 92% at 50% 50%, #000 10%, transparent 92%);
-  mask-image: radial-gradient(92% 92% at 50% 50%, #000 10%, transparent 92%);
-  pointer-events: none;
-}
-
-.touchpad[data-state='drag'] .touchpad-grid {
-  background-image: radial-gradient(rgba(200, 255, 61, 0.22) 1px, transparent 1px);
-  opacity: 0.8;
-}
-
-.touchpad-tip {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  padding: 10px 12px 10px;
-  text-align: center;
-  font-size: 10px;
-  line-height: 1.35;
-  color: var(--muted-2);
-  background: linear-gradient(0deg, rgba(7, 9, 11, 0.92) 20%, transparent 100%);
-  pointer-events: none;
-  z-index: 2;
-}
-
-.touchpad-off {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--muted);
-  background: rgba(5, 6, 7, 0.55);
-}
-
-.desktop-tip {
-  flex: none;
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  padding: 9px 12px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid var(--line);
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: var(--muted);
-}
-
-.desktop-tip svg {
-  flex: none;
-  margin-top: 1px;
-  color: var(--lime);
-}
-
 /* ------------------------------ control dock ------------------------------ */
 
 .control-dock {
   flex: none;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 5px 12px 4px;
+  gap: 6px;
+  padding: 4px 10px 2px;
 }
 
 .kb-panel {
@@ -879,9 +439,9 @@
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-height: 50px;
+  min-height: 46px;
   padding: 0 10px;
-  border-radius: 16px;
+  border-radius: 15px;
   background: rgba(22, 26, 32, 0.88);
   border: 1px solid var(--line-strong);
   color: var(--text);

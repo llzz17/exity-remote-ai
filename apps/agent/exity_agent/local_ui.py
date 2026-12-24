@@ -24,7 +24,7 @@ MAX_BODY_BYTES = 64 * 1024
 CALL_TIMEOUT = 40.0
 
 PANEL_CSP = (
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
     "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 COMMON_HEADERS = {
@@ -203,6 +203,8 @@ class _PanelHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/state":
                 self._json(200, self._call(self.panel.runtime.local_state()))
+            elif path == "/api/ai/providers":
+                self._json(200, self.panel.runtime.ai_providers_state())
             elif path == "/api/audit":
                 try:
                     limit = int((query.get("limit") or ["50"])[0])
@@ -239,6 +241,16 @@ class _PanelHandler(BaseHTTPRequestHandler):
                 self._json(status, result)
             elif path == "/api/settings":
                 self._json(200, self._call(runtime.update_settings(body)))
+            elif path == "/api/ai/providers":
+                self._json(200, self._call(runtime.add_ai_provider(body)))
+            elif path == "/api/ai/providers/update":
+                self._json(200, self._call(runtime.update_ai_provider(body)))
+            elif path == "/api/ai/providers/delete":
+                self._json(200, self._call(runtime.delete_ai_provider(body)))
+            elif path == "/api/ai/providers/activate":
+                self._json(200, self._call(runtime.activate_ai_provider(body)))
+            elif path == "/api/ai/providers/test":
+                self._json(200, self._call(runtime.test_ai_provider(body)))
             elif path == "/api/remote/toggle":
                 enabled = body.get("enabled")
                 if not isinstance(enabled, bool):

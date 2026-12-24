@@ -358,8 +358,8 @@ async def test_stream_new_start_resets_adaptation_and_status_reports_effective(t
         runtime._last_adapt_change = 0.0
         await phone_says(runtime, {"t": "stream_feedback", "recvFps": 5})
         assert runtime._bad_streak == 1
-        # 47/60 = 0.78 — не плохо (<0.7) и не хорошо (<0.8): нейтральный фидбэк
-        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 47, "rttMs": 100})
+        # 52/60 = 0.867 — не плохо (<0.85) и не хорошо (<0.9): нейтральный фидбэк
+        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 52, "rttMs": 100})
         assert runtime._bad_streak == 0 and runtime._good_streak == 0
         assert runtime._effective_fps == 60.0 and runtime._effective_quality == 78
         # stream_stop тоже сбрасывает серии (и ничего не адаптирует после себя)
@@ -593,6 +593,60 @@ async def test_recovery_restores_resolution_before_quality(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_tunnel_24fps_triggers_quality_drop_to_hold_30(tmp_path, monkeypatch):
+    """Туннель 30/q58, 800×450: recv 24/30 (0.8) — уже плохо (<0.85·30=25.5):
+    после 2 подряд качество 58→53 (FPS 30), ещё 2 → 48. recv 26 (0.867) —
+    нейтрально (0.85–0.9), ничего не меняет; recv 28/30 — хорошо (≥27),
+    качество возвращается к 58 после 4 good + ≥4 с; FPS всегда 30."""
+    runtime, relay, capture, inputs, orch = make_runtime(tmp_path, monkeypatch)
+    await runtime.start()
+    try:
+        await runtime._handle_relay_message({"type": "presence", "agentOnline": True, "phonesOnline": 1})
+        await phone_says(runtime, {"t": "stream_start", "maxWidth": 800, "maxHeight": 450, "quality": 58, "maxFps": 30})
+        assert capture.settings.max_width == 800 and capture.settings.max_height == 450
+        assert capture.settings.quality == 58 and capture.settings.max_fps == 30.0
+        # один плохой фидбэк — гистерезис: ещё ничего не меняем
+        runtime._last_adapt_change = 0.0
+        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 24.0, "rttMs": 250.0})
+        assert runtime._effective_quality == 58 and runtime._effective_fps == 30.0
+        assert runtime._bad_streak == 1
+        # второй подряд recv 24 — плохо (24 < 25.5) → качество 58→53, FPS 30
+        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 24.0, "rttMs": 250.0})
+        assert runtime._effective_quality == 53 and capture.quality == 53
+        assert runtime._effective_fps == 30.0 and capture.settings.max_fps == 30.0
+        assert runtime._resolution_scale == 1.0
+        # ещё 2 подряд recv 24 → 48; 24 fps больше не «норма»
+        await send_bad_pair(runtime, recv_fps=24.0, rtt_ms=250.0)
+        assert runtime._effective_quality == 48 and capture.quality == 48
+        assert runtime._effective_fps == 30.0 and capture.settings.max_fps == 30.0
+        assert runtime._resolution_scale == 1.0
+        # recv 26 (0.867) — нейтрально (между 0.85 и 0.9): ничего не меняется,
+        # серии сбрасываются — настройки на ровных ~26–30 не дёргаются
+        for _ in range(4):
+            runtime._last_adapt_change = 0.0
+            await phone_says(runtime, {"t": "stream_feedback", "recvFps": 26.0, "rttMs": 250.0})
+        assert runtime._effective_quality == 48 and capture.quality == 48
+        assert runtime._effective_fps == 30.0
+        assert runtime._bad_streak == 0 and runtime._good_streak == 0
+        # 4 good (recv 28) подряд, но быстро — без ≥4 с восстановления нет
+        for _ in range(4):
+            await phone_says(runtime, {"t": "stream_feedback", "recvFps": 28.0, "rttMs": 250.0})
+        assert runtime._effective_quality == 48 and capture.quality == 48
+        # 4 good + ≥4 с непрерывно хорошего приёма (recv 28/30 ≥ 27) → +3 до 58
+        for expected_quality in (51, 54, 57, 58):
+            await send_good_burst(runtime, 4, recv_fps=28.0, rtt_ms=250.0)
+            assert runtime._effective_quality == expected_quality and capture.quality == expected_quality
+            assert runtime._effective_fps == 30.0 and capture.settings.max_fps == 30.0
+            assert runtime._resolution_scale == 1.0
+        # выше базы 58 не поднимается; FPS всегда 30
+        await send_good_burst(runtime, 12, recv_fps=30.0, rtt_ms=250.0)
+        assert runtime._effective_quality == 58 and runtime._effective_fps == 30.0
+        assert capture.settings.quality == 58 and capture.settings.max_fps == 30.0
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_stream_recovery_waits_for_sustained_good_metrics(tmp_path, monkeypatch):
     runtime, relay, capture, inputs, orch = make_runtime(tmp_path, monkeypatch)
     await runtime.start()
@@ -634,7 +688,7 @@ async def test_stream_recovery_works_at_tunnel_rtt(tmp_path, monkeypatch):
     try:
         await runtime._handle_relay_message({"type": "presence", "agentOnline": True, "phonesOnline": 1})
         await phone_says(runtime, {"t": "stream_start", "maxWidth": 1404, "maxHeight": 1000, "quality": 75, "maxFps": 60})
-        # 40 < 0.7·60 = 42 — плохо: качество 75→70, FPS остаётся 60
+        # 40 < 0.85·60 = 51 — плохо: качество 75→70, FPS остаётся 60
         await send_bad_pair(runtime, recv_fps=40.0, rtt_ms=247.0)
         assert runtime._effective_quality == 70 and runtime._effective_fps == 60.0
         # 4 good + ≥4 с при RTT 247 → качество растёт обратно
@@ -647,13 +701,13 @@ async def test_stream_recovery_works_at_tunnel_rtt(tmp_path, monkeypatch):
             runtime._last_adapt_change = 0.0
             await phone_says(runtime, {"t": "stream_feedback", "recvFps": 60.0, "rttMs": 350.0})
         assert runtime._effective_quality == 75 and runtime._effective_fps == 60.0
-        # экстремальный RTT (1500 мс) вместе с просевшим recv (50 < 54) — bad:
-        # 50 не < 42, поэтому срабатывает только связка RTT>1200 + recv<0.9·eff
+        # экстремальный RTT (1500 мс) вместе с просевшим recv (52 < 54) — bad:
+        # 52 не < 51 (порог 0.85), поэтому срабатывает связка RTT>1200 + recv<0.9·eff
         runtime._last_adapt_change = 0.0
-        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 50.0, "rttMs": 1500.0})
+        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 52.0, "rttMs": 1500.0})
         assert runtime._bad_streak == 1
         runtime._last_adapt_change = 0.0
-        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 50.0, "rttMs": 1500.0})
+        await phone_says(runtime, {"t": "stream_feedback", "recvFps": 52.0, "rttMs": 1500.0})
         assert runtime._effective_quality == 70 and runtime._effective_fps == 60.0
         # recv 60 при RTT 1500 — не плохо (recv не просел): ничего не снижаем
         for _ in range(4):
@@ -840,7 +894,7 @@ async def test_high_rtt_shrinks_window(tmp_path, monkeypatch):
         assert runtime._ack_window() == 10  # RTT по умолчанию 250 мс
         await phone_says(runtime, {"t": "stream_feedback", "recvFps": 30, "rttMs": 500})
         assert runtime._last_feedback_rtt_ms == 500.0
-        assert runtime._ack_window() == 11  # ceil(30*300/1000)+2, cap не срабатывает (<600)
+        assert runtime._ack_window() == 17  # ceil(30*500/1000)+2, cap 500 мс (<600)
         await phone_says(runtime, {"t": "stream_feedback", "recvFps": 30, "rttMs": 800})
         assert runtime._ack_window() == 4  # >600 мс → ≤4
         await phone_says(runtime, {"t": "stream_feedback", "recvFps": 30, "rttMs": 5000})

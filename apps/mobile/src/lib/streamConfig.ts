@@ -1,22 +1,20 @@
 /**
  * Screen stream request settings + stall watchdog helpers.
  *
- * Two profiles are selected automatically from the page origin:
+ * Stability first: every profile targets 30 FPS (60 FPS requests are gone — on
+ * phones they were never stable).
  *  - LAN / direct relay (http://<ip>:8787, localhost, self-hosted HTTPS):
- *    60 FPS, 936×526 on a 390×844 phone viewport, q62 — the network is fast. Larger
- *    resolutions/quality were CPU-bound in capture/encode and made 60 FPS
- *    unstable, so the LAN request stays at 936×526 (a 2× zoom button is
- *    available in the UI for reading small text).
- *  - Cloudflare Quick Tunnel (*.trycloudflare.com): the free tunnel carries
- *    roughly 1.3 MB/s here (measured), so 60 FPS at high quality quickly
- *    saturates it and frames stall. A conservative 30 FPS / 936×526 / q56
- *    profile fits the budget and stays smooth; the agent still adapts further
- *    via stream_feedback if the channel gets worse.
+ *    30 FPS, 936×800 request (16:9 → 936×526 on a 390×844 phone), quality 62.
+ *    The agent still adapts quality further via `stream_feedback` if needed.
+ *  - Cloudflare Quick Tunnel (*.trycloudflare.com): a fixed 30 FPS, 800×450,
+ *    quality 58 profile independent of the viewport. Fewer pixels/bytes per
+ *    frame keep 30 FPS sustainable over the free tunnel / VPN; quality 58 is
+ *    slightly above the old q56, so there are fewer compression artefacts.
  */
 import { clamp } from './format';
 
 export const STREAM_QUALITY = 62;
-export const STREAM_TARGET_FPS = 60;
+export const STREAM_TARGET_FPS = 30;
 export const STREAM_MAX_WIDTH = 1200;
 export const STREAM_MAX_HEIGHT = 800;
 
@@ -25,12 +23,11 @@ const WIDTH_SCALE = 1.2;
 const MIN_WIDTH = 800;
 const FALLBACK_VIEWPORT_WIDTH = 390;
 
-/** Cloudflare Quick Tunnel profile: ~1.3 MB/s budget → stable 30 FPS. */
-export const TUNNEL_STREAM_QUALITY = 56;
+/** Cloudflare Quick Tunnel profile: fixed 800×450 / q58 / 30 FPS for any viewport. */
+export const TUNNEL_STREAM_QUALITY = 58;
 export const TUNNEL_STREAM_TARGET_FPS = 30;
-const TUNNEL_WIDTH_SCALE = 1.2;
-const TUNNEL_MAX_WIDTH = 960;
-const TUNNEL_MAX_HEIGHT = 600;
+export const TUNNEL_STREAM_MAX_WIDTH = 800;
+export const TUNNEL_STREAM_MAX_HEIGHT = 450;
 
 export interface StreamDimensions {
   maxWidth: number;
@@ -74,19 +71,14 @@ export function streamDimensions(innerWidth: number, devicePixelRatio: number): 
 
 /**
  * Full stream profile for the current page origin.
- *  - LAN/localhost: 60 FPS, 936×800 (16:9 → 936×526 on a 390×844 viewport), q62.
- *  - Cloudflare Quick Tunnel: 30 FPS, 936×600 (16:9 → 936×526), q56.
+ *  - LAN/localhost: 30 FPS, 936×800 (16:9 → 936×526 on a 390×844 viewport), q62.
+ *  - Cloudflare Quick Tunnel: 30 FPS, fixed 800×450, q58 (viewport-independent).
  */
 export function streamProfile(hostname: string, innerWidth: number, devicePixelRatio: number): StreamProfile {
   if (isTunnelOrigin(hostname)) {
-    const maxWidth = clamp(
-      Math.round(normalizedWidth(innerWidth) * normalizedDpr(devicePixelRatio) * TUNNEL_WIDTH_SCALE),
-      MIN_WIDTH,
-      TUNNEL_MAX_WIDTH,
-    );
     return {
-      maxWidth,
-      maxHeight: TUNNEL_MAX_HEIGHT,
+      maxWidth: TUNNEL_STREAM_MAX_WIDTH,
+      maxHeight: TUNNEL_STREAM_MAX_HEIGHT,
       quality: TUNNEL_STREAM_QUALITY,
       maxFps: TUNNEL_STREAM_TARGET_FPS,
     };

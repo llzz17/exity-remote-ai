@@ -11,13 +11,21 @@ import {
   streamDimensions,
   streamProfile,
   streamWatchdogTick,
+  TUNNEL_STREAM_MAX_HEIGHT,
+  TUNNEL_STREAM_MAX_WIDTH,
   TUNNEL_STREAM_QUALITY,
   TUNNEL_STREAM_TARGET_FPS,
 } from '../streamConfig';
 
-describe('stream request settings', () => {
-  it('LAN profile: 60 fps, quality 62 and 936×800 for a 390×844 viewport', () => {
-    expect(STREAM_TARGET_FPS).toBe(60);
+describe('stream request settings — stable 30 FPS profiles', () => {
+  it('requests 30 fps everywhere (no 60 fps profiles remain)', () => {
+    expect(STREAM_TARGET_FPS).toBe(30);
+    expect(TUNNEL_STREAM_TARGET_FPS).toBe(30);
+    expect(streamProfile('192.168.0.119', 390, 2).maxFps).toBe(30);
+    expect(streamProfile('abc-def.trycloudflare.com', 390, 2).maxFps).toBe(30);
+  });
+
+  it('LAN profile: 30 fps, quality 62 and 936×800 for a 390×844 viewport', () => {
     expect(STREAM_QUALITY).toBeGreaterThanOrEqual(60);
     expect(STREAM_QUALITY).toBeLessThanOrEqual(64);
     expect(STREAM_QUALITY).toBeLessThanOrEqual(85);
@@ -25,7 +33,7 @@ describe('stream request settings', () => {
       maxWidth: 936,
       maxHeight: 800,
       quality: STREAM_QUALITY,
-      maxFps: 60,
+      maxFps: 30,
     });
   });
 
@@ -57,23 +65,16 @@ describe('stream request settings', () => {
     expect(isTunnelOrigin('my-trycloudflare.com.evil.example')).toBe(false);
   });
 
-  it('uses a conservative stable profile over the Quick Tunnel (~1.3 MB/s budget)', () => {
+  it('uses a fixed 800×450 / q58 / 30 fps profile over the Quick Tunnel for any viewport', () => {
+    expect(TUNNEL_STREAM_MAX_WIDTH).toBe(800);
+    expect(TUNNEL_STREAM_MAX_HEIGHT).toBe(450);
+    expect(TUNNEL_STREAM_QUALITY).toBe(58);
     expect(TUNNEL_STREAM_TARGET_FPS).toBe(30);
-    expect(TUNNEL_STREAM_QUALITY).toBeGreaterThanOrEqual(52);
-    expect(TUNNEL_STREAM_QUALITY).toBeLessThanOrEqual(60);
-    expect(streamProfile('abc-def.trycloudflare.com', 390, 2)).toEqual({
-      maxWidth: 936,
-      maxHeight: 600,
-      quality: TUNNEL_STREAM_QUALITY,
-      maxFps: 30,
-    });
-    // Very wide/landscape viewport is capped at 960×600.
-    expect(streamProfile('abc-def.trycloudflare.com', 1280, 2)).toEqual({
-      maxWidth: 960,
-      maxHeight: 600,
-      quality: TUNNEL_STREAM_QUALITY,
-      maxFps: 30,
-    });
+    const expected = { maxWidth: 800, maxHeight: 450, quality: 58, maxFps: 30 };
+    expect(streamProfile('abc-def.trycloudflare.com', 390, 2)).toEqual(expected);
+    expect(streamProfile('abc-def.trycloudflare.com', 320, 1)).toEqual(expected);
+    expect(streamProfile('abc-def.trycloudflare.com', 1280, 2)).toEqual(expected);
+    expect(streamProfile('abc-def.trycloudflare.com', Number.NaN, Number.NaN)).toEqual(expected);
   });
 });
 

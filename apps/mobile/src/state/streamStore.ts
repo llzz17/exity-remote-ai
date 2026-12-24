@@ -4,12 +4,12 @@
  * Only the Desktop view subscribes (via useSyncExternalStore), so frames
  * never re-render the rest of the app. `snapshot.frame` always points at the
  * newest frame, but listeners are notified at most once per animation frame
- * (the last pushed frame wins): at 60 fps this coalesces bursts of frames
- * into one React render and keeps pointer input responsive.
+ * (the last pushed frame wins): this coalesces bursts of frames into one React
+ * render and keeps pointer input responsive while the screen is being touched.
  *
  * Every frame becomes a Blob URL; the previous URL is revoked ~2 s after it
  * has been replaced, which is long enough for the <img> to have committed and
- * started decoding it at 60 fps while keeping memory bounded.
+ * started decoding it while keeping memory bounded.
  */
 import type { FrameHeader } from '../lib/types';
 

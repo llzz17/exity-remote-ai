@@ -24,7 +24,7 @@ git ls-files docs/screenshots apps/mobile/package-lock.json tests .github deploy
 Проверка на секреты и личные данные в файлах, которые уходят в git (`--untracked` включает ещё не закоммиченные файлы; работает и до первого коммита):
 
 ```powershell
-# ключи DeepSeek и похожие секреты
+# ключи AI-провайдеров (sk-…) и похожие секреты
 git grep --untracked -n -I -E "sk-[A-Za-z0-9_-]{20,}" -- . ":!docs/PUBLISHING_GITHUB.md"
 # токены/ключи из локальной конфигурации (значения, а не имена полей)
 git grep --untracked -n -I -E "(local_admin_token|device_token|e2e_key|phoneToken)\"?\s*[:=]\s*\"?[A-Za-z0-9_-]{20,}" -- . ":!docs/PUBLISHING_GITHUB.md"
@@ -58,7 +58,7 @@ git log -1 --format="%an <%ae>"
 ## 3. Создание пустого репозитория на GitHub
 
 1. Откройте [github.com/new](https://github.com/new).
-2. **Repository name:** `exity-remote-ai`. **Description:** например «Remote control for a Windows PC from iPhone or Android + DeepSeek AI that runs tasks on the PC».
+2. **Repository name:** `exity-remote-ai`. **Description:** например «Remote control for a Windows PC from iPhone or Android + AI (DeepSeek/OpenAI-compatible) that runs tasks on the PC».
 3. Выберите **Public** (или Private, если пока не готовы публиковать; CI и Security-функции доступны и там, но secret scanning/push protection для приватных — по тарифу).
 4. **Не добавляйте** README, `.gitignore` и лицензию: они уже есть в репозитории, иначе истории разойдутся и первый push будет отклонён.
 5. Нажмите **Create repository** и скопируйте адрес вида `https://github.com/<user>/exity-remote-ai.git`.
@@ -87,7 +87,7 @@ git push -u origin main
 winget install --id GitHub.cli
 gh auth login                 # GitHub.com → HTTPS → Login with a web browser
 gh repo create exity-remote-ai --public --source . --remote origin --push `
-  --description "Remote control for a Windows PC from iPhone or Android + DeepSeek AI"
+  --description "Remote control for a Windows PC from iPhone or Android + AI (DeepSeek/OpenAI-compatible)"
 ```
 
 `gh repo create` создаст репозиторий, добавит `origin` и отправит текущую ветку (убедитесь, что вы на `main`). Если репозиторий уже создан вручную, хватает `git push -u origin main`.
@@ -136,13 +136,13 @@ git push
 ## 8. Что нельзя загружать на GitHub
 
 - `.local-data/` (база relay, журналы, локальная конфигурация, скриншоты тестов) и `%APPDATA%\ExityRemoteAI\` (`config.json`, `audit.jsonl`, `chat.json`, `logs/`);
-- ключи DeepSeek (`sk-…`), токены, `e2e_key`, `pairSecret`, `local_admin_token`, содержимое QR-кодов;
+- ключи AI-провайдеров (`sk-…` и др.), токены, `e2e_key`, `pairSecret`, `local_admin_token`, содержимое QR-кодов;
 - `bin/cloudflared.exe` и прочие бинарники, `apps/mobile/dist/`, `node_modules/`, `.venv/`;
 - публичные адреса **вашего** туннеля (`https://<random>.trycloudflare.com`) — в документации и issue;
 - скриншоты реального рабочего стола с личными данными, имена пользователей, пути вида `C:\Users\<реальное имя>`, IP-адреса ваших машин и серверов;
 - `.env` с реальными значениями (шаблон `deploy/.env.example` — можно).
 
-**Если секрет всё же попал в коммит:** сначала отзовите его (перевыпустите ключ DeepSeek; отзовите телефоны в локальной панели; при необходимости удалите `%APPDATA%\ExityRemoteAI\config.json` и привяжите телефон заново), затем вычистите историю (`git filter-repo`, интерактивный rebase) и сделайте force-push **до** того, как репозиторий стал публичным/его кто-то склонировал. Если репозиторий уже публичный — после отзыва секрета обратитесь в поддержку GitHub для очистки кэша/форков; помните, что копии могли остаться у других.
+**Если секрет всё же попал в коммит:** сначала отзовите его (перевыпустите скомпрометированные API-ключи AI-провайдеров; отзовите телефоны в локальной панели; при необходимости удалите `%APPDATA%\ExityRemoteAI\config.json` и привяжите телефон заново), затем вычистите историю (`git filter-repo`, интерактивный rebase) и сделайте force-push **до** того, как репозиторий стал публичным/его кто-то склонировал. Если репозиторий уже публичный — после отзыва секрета обратитесь в поддержку GitHub для очистки кэша/форков; помните, что копии могли остаться у других.
 
 ## 9. Если первый коммит сделан с нейтральным автором
 
@@ -168,10 +168,10 @@ git rebase -r --root --exec "git commit --amend --no-edit --reset-author"
 ## 10. Финальный чек-лист перед публикацией
 
 - [ ] `git status` чистый или содержит только осознанные изменения; `.local-data/`, `.venv/`, `bin/`, `dist/`, `node_modules/`, `config.json`, `*.db`, `.env` игнорируются.
-- [ ] В `git ls-files` и истории нет ключей DeepSeek, токенов, `config.json`, `audit.jsonl`, `chat.json`, личных путей, старых IP и адресов вашего туннеля.
+- [ ] В `git ls-files` и истории нет ключей AI-провайдеров, токенов, `config.json`, `audit.jsonl`, `chat.json`, личных путей, старых IP и адресов вашего туннеля.
 - [ ] `docs/screenshots/`, `apps/mobile/package-lock.json`, `tests/` присутствуют в репозитории.
 - [ ] `README.md` открывается, картинки на месте, ссылки не ведут в никуда; раздел «Как запустить на Windows (пошагово)» соответствует скриптам (`setup.cmd` → `install-service.cmd` → `open-panel.cmd`).
 - [ ] CI зелёный: `mobile`, `relay`, `agent-unit`.
 - [ ] Включены Private vulnerability reporting, Dependabot, (если доступно) secret scanning + push protection.
 - [ ] Создан тег `v1.0.0` и Release с описанием и автоматическим Source code zip.
-- [ ] Ключ DeepSeek и токены **не** публиковались в чатах/issue; при сомнении — перевыпущены.
+- [ ] Ключи AI-провайдеров и токены **не** публиковались в чатах/issue; при сомнении — перевыпущены.
